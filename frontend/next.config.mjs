@@ -10,6 +10,9 @@ const nextConfig = {
   typescript: {
     ignoreBuildErrors: false,
   },
+  experimental: {
+    optimizePackageImports: ['lucide-react', '@base-ui/react'],
+  },
   async rewrites() {
     if (process.env.NODE_ENV !== 'development') {
       return [];

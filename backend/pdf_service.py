@@ -8,14 +8,7 @@ import io
 from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import text
-from fpdf import FPDF
 import models
-
-try:
-    from weasyprint import HTML, CSS
-    WEASYPRINT_AVAILABLE = True
-except (ImportError, OSError):
-    WEASYPRINT_AVAILABLE = False
 
 
 # ── Clean text helper for PDF rendering ───────────────────────────────────────
@@ -31,32 +24,66 @@ def _safe_str(val) -> str:
         return "".join(c if ord(c) < 128 else "-" for c in s)
 
 
-# ── FPDF Base Class with Clean Academic Header / Footer ───────────────────────
-class AcademicPDF(FPDF):
-    def __init__(self, title_text="MST OPERATIONS PORTAL", subtitle_text="Department of Computer Science & IT", orientation='P'):
-        super().__init__(orientation=orientation, unit='mm', format='A4')
-        self.doc_title = _safe_str(title_text)
-        self.doc_subtitle = _safe_str(subtitle_text)
-        self.set_auto_page_break(auto=True, margin=15)
+# ── Lazy FPDF Base Class with Clean Academic Header / Footer ──────────────────
+_AcademicPDFClass = None
+_WEASYPRINT_CACHE = None
 
-    def header(self):
-        self.set_font('Helvetica', 'B', 13)
-        self.set_text_color(30, 41, 59)
-        self.cell(0, 6, self.doc_title, align='C', new_x='LMARGIN', new_y='NEXT')
-        self.set_font('Helvetica', '', 9)
-        self.set_text_color(100, 116, 139)
-        self.cell(0, 5, self.doc_subtitle, align='C', new_x='LMARGIN', new_y='NEXT')
-        self.set_draw_color(226, 232, 240)
-        self.set_line_width(0.3)
-        self.line(10, self.get_y() + 2, self.w - 10, self.get_y() + 2)
-        self.ln(5)
 
-    def footer(self):
-        self.set_y(-12)
-        self.set_font('Helvetica', '', 8)
-        self.set_text_color(148, 163, 184)
-        page_str = f"Page {self.page_no()}"
-        self.cell(0, 8, f"EduDuty Portal | Generated: {datetime.now().strftime('%d %b %Y %H:%M')} | {page_str}", align='C')
+def _get_academic_pdf_class():
+    """Lazily import fpdf and construct/cache the AcademicPDF FPDF subclass."""
+    global _AcademicPDFClass
+    if _AcademicPDFClass is None:
+        from fpdf import FPDF
+
+        class AcademicPDF(FPDF):
+            def __init__(self, title_text="MST OPERATIONS PORTAL", subtitle_text="Department of Computer Science & IT", orientation='P'):
+                super().__init__(orientation=orientation, unit='mm', format='A4')
+                self.doc_title = _safe_str(title_text)
+                self.doc_subtitle = _safe_str(subtitle_text)
+                self.set_auto_page_break(auto=True, margin=15)
+
+            def header(self):
+                self.set_font('Helvetica', 'B', 13)
+                self.set_text_color(30, 41, 59)
+                self.cell(0, 6, self.doc_title, align='C', new_x='LMARGIN', new_y='NEXT')
+                self.set_font('Helvetica', '', 9)
+                self.set_text_color(100, 116, 139)
+                self.cell(0, 5, self.doc_subtitle, align='C', new_x='LMARGIN', new_y='NEXT')
+                self.set_draw_color(226, 232, 240)
+                self.set_line_width(0.3)
+                self.line(10, self.get_y() + 2, self.w - 10, self.get_y() + 2)
+                self.ln(5)
+
+            def footer(self):
+                self.set_y(-12)
+                self.set_font('Helvetica', '', 8)
+                self.set_text_color(148, 163, 184)
+                page_str = f"Page {self.page_no()}"
+                self.cell(0, 8, f"EduDuty Portal | Generated: {datetime.now().strftime('%d %b %Y %H:%M')} | {page_str}", align='C')
+
+        _AcademicPDFClass = AcademicPDF
+    return _AcademicPDFClass
+
+
+def _get_weasyprint():
+    """Lazily import weasyprint and cache (HTML, CSS) or (None, None)."""
+    global _WEASYPRINT_CACHE
+    if _WEASYPRINT_CACHE is None:
+        try:
+            from weasyprint import HTML, CSS
+            _WEASYPRINT_CACHE = (HTML, CSS)
+        except (ImportError, OSError):
+            _WEASYPRINT_CACHE = (None, None)
+    return _WEASYPRINT_CACHE
+
+
+def __getattr__(name: str):
+    if name == "AcademicPDF":
+        return _get_academic_pdf_class()
+    if name == "WEASYPRINT_AVAILABLE":
+        html_cls, _ = _get_weasyprint()
+        return html_cls is not None
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ── Direct fpdf2 Seating Chart PDF ─────────────────────────────────────────────
@@ -74,7 +101,7 @@ def build_seating_pdf(mst_exam_id: int, room_id: int, db: Session) -> bytes:
         if fac:
             invigilator = fac.name
 
-    pdf = AcademicPDF(
+    pdf = _get_academic_pdf_class()(
         title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
         subtitle_text=f"MST Examination Seating Chart & Attendance Sheet — Room {room.room_number}",
         orientation='P'
@@ -154,7 +181,7 @@ def build_student_pdf(roll_number: str, db: Session) -> bytes:
     eligibility_rows = db.query(models.MstEligibility).filter_by(student_id=student.id).all()
     attempt_rows = db.query(models.MstAttempt).filter_by(student_id=student.id).all()
 
-    pdf = AcademicPDF(
+    pdf = _get_academic_pdf_class()(
         title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
         subtitle_text=f"Student Academic & Examination Dossier — {_safe_str(student.roll_number)}",
         orientation='P'
@@ -260,7 +287,7 @@ def build_student_pdf(roll_number: str, db: Session) -> bytes:
 
 # ── Direct fpdf2 VT Compulsory List PDF ────────────────────────────────────────
 def build_follow_up_pdf(rows) -> bytes:
-    pdf = AcademicPDF(
+    pdf = _get_academic_pdf_class()(
         title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
         subtitle_text="VT Remedial Examination — Compulsory Candidates List",
         orientation='L'
@@ -315,7 +342,7 @@ def build_duties_pdf(mst_exam_id: int, db: Session) -> bytes:
     if exam.time_slot:
         subtitle += f" · {exam.time_slot}"
 
-    pdf = AcademicPDF(
+    pdf = _get_academic_pdf_class()(
         title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
         subtitle_text=subtitle,
         orientation='P',
@@ -351,7 +378,8 @@ def render_pdf(html: str) -> bytes:
     Renders PDF bytes from HTML if WeasyPrint is available,
     otherwise renders a clean fpdf2 document without crashing.
     """
-    if WEASYPRINT_AVAILABLE:
+    HTML, CSS = _get_weasyprint()
+    if HTML is not None:
         try:
             return HTML(string=html).write_pdf(
                 stylesheets=[CSS(string="@page { margin: 15mm; }")]
@@ -360,7 +388,7 @@ def render_pdf(html: str) -> bytes:
             pass
 
     # Clean fpdf2 fallback for any HTML text
-    pdf = AcademicPDF()
+    pdf = _get_academic_pdf_class()()
     pdf.add_page()
     pdf.set_font('Helvetica', '', 10)
     pdf.cell(0, 8, "Document Generated via EduDuty PDF Engine", new_x='LMARGIN', new_y='NEXT')

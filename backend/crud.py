@@ -204,8 +204,19 @@ def check_faculty_availability(db: Session, day_of_week: str, period_start: str,
     Overlap condition: existing.start < new.end  AND  existing.end > new.start
     (string comparison works because times are zero-padded HH:MM format)
     """
+    all_faculty = db.query(models.Faculty).all()
+    overlapping_entries = active_timetable_query(db).filter(
+        models.FacultyTimetable.day_of_week == day_of_week,
+        # standard interval-overlap test
+        models.FacultyTimetable.period_start < period_end,
+        models.FacultyTimetable.period_end > period_start,
+    ).all()
+    clash_by_faculty = {}
+    for entry in overlapping_entries:
+        clash_by_faculty.setdefault(entry.faculty_id, entry)
+
     results = []
-    for f in db.query(models.Faculty).all():
+    for f in all_faculty:
         if f.exempt_from_duty:
             results.append(schemas.FacultyAvailabilityResult(
                 faculty_id=f.id,
@@ -215,13 +226,7 @@ def check_faculty_availability(db: Session, day_of_week: str, period_start: str,
             ))
             continue
 
-        clash = active_timetable_query(db).filter(
-            models.FacultyTimetable.faculty_id == f.id,
-            models.FacultyTimetable.day_of_week == day_of_week,
-            # standard interval-overlap test
-            models.FacultyTimetable.period_start < period_end,
-            models.FacultyTimetable.period_end   > period_start,
-        ).first()
+        clash = clash_by_faculty.get(f.id)
 
         if clash:
             results.append(schemas.FacultyAvailabilityResult(

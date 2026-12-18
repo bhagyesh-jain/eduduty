@@ -26,7 +26,7 @@ import {
   RefreshCw, FileSpreadsheet, FileText,
   Filter, AlertCircle
 } from "lucide-react"
-import { apiFetch, getApiErrorMessage, openAuthenticatedFile } from "@/lib/api"
+import { apiFetch, getApiErrorMessage, getCachedJson, openAuthenticatedFile } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 
 type FollowUpRecord = {
@@ -113,10 +113,10 @@ function statusBadge(status: string, override: boolean) {
 }
 
 export default function FollowUpPage() {
-  const [records, setRecords] = useState<FollowUpRecord[]>([])
-  const [classes, setClasses] = useState<ClassRow[]>([])
-  const [stats, setStats] = useState<Stats | null>(null)
-  const [isLoading, setIsLoading] = useState(true)
+  const [records, setRecords] = useState<FollowUpRecord[]>(() => getCachedJson<FollowUpRecord[]>("/follow-up") ?? [])
+  const [classes, setClasses] = useState<ClassRow[]>(() => getCachedJson<ClassRow[]>("/classes") ?? [])
+  const [stats, setStats] = useState<Stats | null>(() => getCachedJson<Stats>("/follow-up/stats"))
+  const [isLoading, setIsLoading] = useState(() => !getCachedJson<FollowUpRecord[]>("/follow-up"))
   const [recalcBusy, setRecalcBusy] = useState(false)
   const [classFilter, setClassFilter] = useState<string>("all")
   const [finalFilter, setFinalFilter] = useState<string>("all")
@@ -128,18 +128,30 @@ export default function FollowUpPage() {
   const { toast } = useToast()
   const { session, loading: authLoading } = useAuth()
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (forceRefresh = false) => {
     if (authLoading || !session) return
     const p = new URLSearchParams()
     if (classFilter !== "all") p.set("class_id", classFilter)
     if (finalFilter !== "all") p.set("final_status", finalFilter)
     if (search.trim()) p.set("search", search.trim())
     const q = p.toString()
-    setIsLoading(true)
+    const recEndpoint = `/follow-up${q ? `?${q}` : ""}`
+    const statEndpoint = `/follow-up/stats${classFilter !== "all" ? `?class_id=${classFilter}` : ""}`
+
+    const cachedRec = !forceRefresh ? getCachedJson<FollowUpRecord[]>(recEndpoint) : null
+    const cachedStat = !forceRefresh ? getCachedJson<Stats>(statEndpoint) : null
+    if (cachedRec) {
+      setRecords(cachedRec)
+      setIsLoading(false)
+    } else {
+      setIsLoading(true)
+    }
+    if (cachedStat) setStats(cachedStat)
+
     try {
       const [recRes, statRes] = await Promise.all([
-        apiFetch(`/follow-up${q ? `?${q}` : ""}`),
-        apiFetch(`/follow-up/stats${classFilter !== "all" ? `?class_id=${classFilter}` : ""}`),
+        apiFetch(recEndpoint, { bypassCache: true }),
+        apiFetch(statEndpoint, { bypassCache: true }),
       ])
       if (recRes.ok) setRecords(await recRes.json())
       if (statRes.ok) setStats(await statRes.json())
@@ -152,7 +164,9 @@ export default function FollowUpPage() {
 
   useEffect(() => {
     if (authLoading || !session) return
-    apiFetch("/classes").then((r) => r.ok ? r.json() : []).then(setClasses).catch(() => {})
+    const cachedClasses = getCachedJson<ClassRow[]>("/classes")
+    if (cachedClasses) setClasses(cachedClasses)
+    apiFetch("/classes", { bypassCache: true }).then((r) => r.ok ? r.json() : []).then(setClasses).catch(() => {})
   }, [authLoading, session])
 
   useEffect(() => {

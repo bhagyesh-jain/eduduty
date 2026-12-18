@@ -16,7 +16,7 @@ import {
   AlertCircle, CalendarDays, Plus, X, Save, Table2, UploadCloud,
   ImageIcon, Edit2, Calendar,
 } from "lucide-react"
-import { apiFetch as rawApiFetch, apiFetchJson as apiFetch, getApiErrorMessage } from "@/lib/api"
+import { apiFetch as rawApiFetch, apiFetchJson as apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 
 const DAYS = ["MON", "TUE", "WED", "THUR", "FRI"] as const
@@ -318,8 +318,8 @@ function TimetableInputTab({
 }) {
   const { toast } = useToast()
   const { session: authSession, loading: authLoading } = useAuth()
-  const [classes, setClasses] = useState<ClassMeta[]>([])
-  const [faculty, setFaculty] = useState<FacultyMeta[]>([])
+  const [classes, setClasses] = useState<ClassMeta[]>(() => getCachedJson<ClassMeta[]>("/classes") ?? [])
+  const [faculty, setFaculty] = useState<FacultyMeta[]>(() => getCachedJson<FacultyMeta[]>("/faculty") ?? [])
   const [classId, setClassId] = useState<number | null>(null)
   const [semester, setSemester] = useState("III")
   const [session, setSession] = useState("Jul-Dec 2026")
@@ -332,13 +332,16 @@ function TimetableInputTab({
 
   useEffect(() => {
     if (authLoading || !authSession) return
-    apiFetch<ClassMeta[]>("/classes").then(setClasses).catch(() => {})
-    apiFetch<FacultyMeta[]>("/faculty").then(setFaculty).catch(() => {})
+    const cc = getCachedJson<ClassMeta[]>("/classes")
+    const cf = getCachedJson<FacultyMeta[]>("/faculty")
+    if (cc) setClasses(cc)
+    if (cf) setFaculty(cf)
+    apiFetch<ClassMeta[]>("/classes", { bypassCache: true }).then(setClasses).catch(() => {})
+    apiFetch<FacultyMeta[]>("/faculty", { bypassCache: true }).then(setFaculty).catch(() => {})
   }, [authLoading, authSession, refreshKey])
 
   useEffect(() => {
     if (authLoading || !authSession || !classId) { setGrid({}); return }
-    setLoading(true)
     type TimetableApiEntry = {
       id?: number
       day_of_week: string
@@ -350,29 +353,44 @@ function TimetableInputTab({
       room?: string
       batch?: string
     }
-    apiFetch<TimetableApiEntry[]>(`/timetable/class/${classId}?semester=${encodeURIComponent(semester)}`)
-      .then((entries) => {
-        const rebuilt: Record<CellKey, TimetableEntry[]> = {}
-        for (const e of entries) {
-          const idx = PERIODS.findIndex(p => p.start === e.period_start)
-          if (idx === -1) continue
-          const k = cellKey(e.day_of_week, idx)
-          const fac = faculty.find(f => f.id === e.faculty_id)
-          const entry: TimetableEntry = {
-            id: e.id,
-            faculty_id: e.faculty_id,
-            faculty_name: fac?.name ?? e.faculty_name,
-            subject_code: e.subject_code ?? "",
-            subject_name: e.subject_name ?? "",
-            room: e.room ?? "",
-            batch: e.batch ?? "",
-          }
-          if (!rebuilt[k]) rebuilt[k] = []
-          rebuilt[k].push(entry)
+    const buildGrid = (entries: TimetableApiEntry[]) => {
+      const rebuilt: Record<CellKey, TimetableEntry[]> = {}
+      for (const e of entries) {
+        const idx = PERIODS.findIndex(p => p.start === e.period_start)
+        if (idx === -1) continue
+        const k = cellKey(e.day_of_week, idx)
+        const fac = faculty.find(f => f.id === e.faculty_id)
+        const entry: TimetableEntry = {
+          id: e.id,
+          faculty_id: e.faculty_id,
+          faculty_name: fac?.name ?? e.faculty_name,
+          subject_code: e.subject_code ?? "",
+          subject_name: e.subject_name ?? "",
+          room: e.room ?? "",
+          batch: e.batch ?? "",
         }
-        setGrid(rebuilt)
+        if (!rebuilt[k]) rebuilt[k] = []
+        rebuilt[k].push(entry)
+      }
+      return rebuilt
+    }
+
+    const endpoint = `/timetable/class/${classId}?semester=${encodeURIComponent(semester)}`
+    const cached = getCachedJson<TimetableApiEntry[]>(endpoint)
+    if (cached) {
+      setGrid(buildGrid(cached))
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
+
+    apiFetch<TimetableApiEntry[]>(endpoint, { bypassCache: true })
+      .then((entries) => {
+        setGrid(buildGrid(entries))
       })
-      .catch(() => setGrid({}))
+      .catch(() => {
+        if (!cached) setGrid({})
+      })
       .finally(() => setLoading(false))
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authLoading, authSession, classId, semester, refreshKey])
@@ -689,8 +707,8 @@ function TimetableInputTab({
 
 // Faculty Free-Busy Grid Tab
 function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
-  const [grid, setGrid]           = useState<GridData | null>(null)
-  const [loading, setLoading]     = useState(true)
+  const [grid, setGrid]           = useState<GridData | null>(() => getCachedJson<GridData>("/mst/faculty-grid"))
+  const [loading, setLoading]     = useState(() => !getCachedJson<GridData>("/mst/faculty-grid"))
   const [error, setError]         = useState<string | null>(null)
   const [search, setSearch]       = useState("")
   const [filterStatus, setFilter] = useState<CellStatus | "all">("all")
@@ -698,13 +716,20 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
 
   const { session, loading: authLoading } = useAuth()
 
-  async function load() {
+  async function load(forceRefresh = false) {
     if (authLoading || !session) return
-    setLoading(true); setError(null)
+    const cached = !forceRefresh ? getCachedJson<GridData>("/mst/faculty-grid") : null
+    if (cached) {
+      setGrid(cached)
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
+    setError(null)
     try {
-      setGrid(await apiFetch<GridData>("/mst/faculty-grid"))
+      setGrid(await apiFetch<GridData>("/mst/faculty-grid", { bypassCache: true }))
     } catch (e) {
-      setError((e as Error).message)
+      if (!cached) setError((e as Error).message)
     } finally {
       setLoading(false)
     }
@@ -769,7 +794,7 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
     <div className="flex flex-col items-center justify-center h-64 gap-4">
       <AlertCircle className="h-10 w-10 text-destructive" />
       <p className="text-sm text-muted-foreground">{error}</p>
-      <Button variant="outline" size="sm" onClick={load}><RefreshCw className="h-3 w-3 mr-2" />Retry</Button>
+      <Button variant="outline" size="sm" onClick={() => load(true)}><RefreshCw className="h-3 w-3 mr-2" />Retry</Button>
     </div>
   )
 
@@ -789,7 +814,7 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
         exam={editingExam}
         open={!!editingExam}
         onOpenChange={open => !open && setEditingExam(null)}
-        onSuccess={load}
+        onSuccess={() => load(true)}
       />
 
       {/* Legend + filters */}
@@ -825,7 +850,7 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
             className="pl-8 h-8 w-48 text-sm"
           />
         </div>
-        <Button variant="outline" size="sm" onClick={load} className="h-8">
+        <Button variant="outline" size="sm" onClick={() => load(true)} className="h-8">
           <RefreshCw className="h-3.5 w-3.5 mr-1.5" />Refresh
         </Button>
       </div>
@@ -913,12 +938,14 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
 export default function TimetablePage() {
   const { session, loading: authLoading } = useAuth()
   const [uploadOpen, setUploadOpen] = useState(false)
-  const [classes, setClasses] = useState<ClassMeta[]>([])
+  const [classes, setClasses] = useState<ClassMeta[]>(() => getCachedJson<ClassMeta[]>("/classes") ?? [])
   const [refreshKey, setRefreshKey] = useState(0)
 
   useEffect(() => {
     if (authLoading || !session) return
-    apiFetch<ClassMeta[]>("/classes").then(setClasses).catch(() => {})
+    const cached = getCachedJson<ClassMeta[]>("/classes")
+    if (cached) setClasses(cached)
+    apiFetch<ClassMeta[]>("/classes", { bypassCache: true }).then(setClasses).catch(() => {})
   }, [authLoading, session])
 
   return (

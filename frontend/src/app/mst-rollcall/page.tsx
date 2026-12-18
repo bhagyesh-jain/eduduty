@@ -12,7 +12,7 @@ import {
   CheckCircle2, XCircle, MinusCircle, Search, RefreshCw,
   Users, UserCheck, UserX, AlertCircle,
 } from "lucide-react"
-import { apiFetchJson as apiFetch } from "@/lib/api"
+import { apiFetchJson as apiFetch, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 
 type Exam = {
@@ -49,13 +49,23 @@ function nextMark(m: Mark): Mark {
 }
 
 export default function RollCallPage() {
-  const [exams,    setExams]    = useState<Exam[]>([])
-  const [examId,   setExamId]   = useState<number | null>(null)
-  const [students, setStudents] = useState<Student[]>([])
-  const [marks,    setMarks]    = useState<Record<number, Mark>>({})
+  const initialExams = getCachedJson<Exam[]>("/mst/exams") ?? []
+  const initialExamId = initialExams.length > 0 ? initialExams[0].id : null
+  const initialStudents = initialExamId ? getCachedJson<Student[]>(`/mst/attendance/rollcall/${initialExamId}`) : null
+
+  const [exams,    setExams]    = useState<Exam[]>(initialExams)
+  const [examId,   setExamId]   = useState<number | null>(initialExamId)
+  const [students, setStudents] = useState<Student[]>(initialStudents ?? [])
+  const [marks,    setMarks]    = useState<Record<number, Mark>>(() => {
+    const m: Record<number, Mark> = {}
+    if (initialStudents) {
+      for (const s of initialStudents) m[s.student_id] = (s.status as Mark) ?? null
+    }
+    return m
+  })
   const [search,   setSearch]   = useState("")
   const [filter,   setFilter]   = useState<"all" | "present" | "absent" | "unmarked">("all")
-  const [loading,  setLoading]  = useState(false)
+  const [loading,  setLoading]  = useState(() => Boolean(initialExamId && !initialStudents))
   const [submitting, setSubmitting] = useState(false)
   const [saving,   setSaving]   = useState<Record<number, boolean>>({})
   const [error, setError] = useState<string | null>(null)
@@ -65,25 +75,46 @@ export default function RollCallPage() {
   // Load exams on mount
   useEffect(() => {
     if (authLoading || !session) return
-    apiFetch<Exam[]>("/mst/exams").then((e) => {
+    const cachedExams = getCachedJson<Exam[]>("/mst/exams")
+    if (cachedExams) {
+      setExams(cachedExams)
+      if (cachedExams.length > 0) setExamId((prev) => prev ?? cachedExams[0].id)
+    }
+    apiFetch<Exam[]>("/mst/exams", { bypassCache: true }).then((e) => {
       setExams(e)
-      if (e.length > 0) setExamId(e[0].id)
+      if (e.length > 0) setExamId((prev) => prev ?? e[0].id)
     }).catch(() => {})
   }, [authLoading, session])
 
   // Load roll-call when exam changes (stable dependency array)
   const loadRollcall = useCallback(async (id: number) => {
     if (authLoading || !session) return
-    setLoading(true)
+    const endpoint = `/mst/attendance/rollcall/${id}`
+    const cached = getCachedJson<Student[]>(endpoint)
+    if (cached) {
+      setStudents(cached)
+      const m: Record<number, Mark> = {}
+      for (const s of cached) m[s.student_id] = (s.status as Mark) ?? null
+      setMarks(m)
+      setLoading(false)
+    } else {
+      setStudents([])
+      setMarks({})
+      setLoading(true)
+    }
     setError(null)
     try {
-      const data = await apiFetch<Student[]>(`/mst/attendance/rollcall/${id}`)
+      const data = await apiFetch<Student[]>(endpoint, { bypassCache: true })
       setStudents(data)
       const m: Record<number, Mark> = {}
       for (const s of data) m[s.student_id] = (s.status as Mark) ?? null
       setMarks(m)
     } catch (e) {
-      setError((e as Error).message)
+      if (!cached) {
+        setStudents([])
+        setMarks({})
+        setError((e as Error).message)
+      }
     } finally {
       setLoading(false)
     }

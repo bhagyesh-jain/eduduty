@@ -15,7 +15,7 @@ import {
   RefreshCw, UserCheck, ShieldCheck, Printer, UserPlus,
   ChevronRight, Edit3, Trash2
 } from 'lucide-react'
-import { apiFetch, getApiErrorMessage, openAuthenticatedFile } from '@/lib/api'
+import { apiFetch, getApiErrorMessage, getCachedJson, openAuthenticatedFile } from '@/lib/api'
 import { useAuth } from '@/lib/auth/context'
 
 type Exam = { id: number; label: string; exam_date: string | null; time_slot: string | null; class_id: number | null; class_name?: string | null; year?: number | null; display_name?: string | null }
@@ -73,11 +73,18 @@ type ActiveDuty = {
 }
 
 export default function DutiesPage() {
+  const initialExams = getCachedJson<Exam[]>("/mst/exams") ?? []
+  const initialActiveExamId = initialExams.length > 0 ? initialExams[0].id : null
+  const initialActiveDutiesRaw = initialActiveExamId != null ? getCachedJson<ActiveDuty[] | ActiveDuty>(`/mst/duties/${initialActiveExamId}`) : null
+  const initialActiveDuties = initialActiveDutiesRaw
+    ? (Array.isArray(initialActiveDutiesRaw) ? initialActiveDutiesRaw : [initialActiveDutiesRaw])
+    : []
+
   const [activeTab, setActiveTab] = useState<"proposal" | "active">("proposal")
-  const [exams, setExams] = useState<Exam[]>([])
-  const [facultyList, setFacultyList] = useState<Faculty[]>([])
-  const [rooms, setRooms] = useState<Room[]>([])
-  const [selectedExams, setSelectedExams] = useState<number[]>([])
+  const [exams, setExams] = useState<Exam[]>(initialExams)
+  const [facultyList, setFacultyList] = useState<Faculty[]>(() => getCachedJson<Faculty[]>("/faculty") ?? [])
+  const [rooms, setRooms] = useState<Room[]>(() => getCachedJson<Room[]>("/rooms") ?? [])
+  const [selectedExams, setSelectedExams] = useState<number[]>(() => initialExams.map((x) => x.id))
 
   // Auto-schedule proposal state
   const [proposalResult, setProposalResult] = useState<Proposal | null>(null)
@@ -87,8 +94,8 @@ export default function DutiesPage() {
   const [applying, setApplying] = useState(false)
 
   // Active roster state
-  const [activeExamId, setActiveExamId] = useState<number | null>(null)
-  const [activeDuties, setActiveDuties] = useState<ActiveDuty[]>([])
+  const [activeExamId, setActiveExamId] = useState<number | null>(initialActiveExamId)
+  const [activeDuties, setActiveDuties] = useState<ActiveDuty[]>(initialActiveDuties)
   const [loadingActive, setLoadingActive] = useState(false)
 
   // Manual assign modal state
@@ -102,18 +109,31 @@ export default function DutiesPage() {
   // Load initial exams, faculty, rooms
   useEffect(() => {
     if (authLoading || !session) return
+    const ce = getCachedJson<Exam[]>("/mst/exams")
+    const cf = getCachedJson<Faculty[]>("/faculty")
+    const cr = getCachedJson<Room[]>("/rooms")
+    if (ce) {
+      setExams(ce)
+      if (ce.length > 0) {
+        setSelectedExams((prev) => (prev.length > 0 ? prev : ce.map((x) => x.id)))
+        setActiveExamId((prev) => prev ?? ce[0].id)
+      }
+    }
+    if (cf) setFacultyList(cf)
+    if (cr) setRooms(cr)
+
     Promise.all([
-      apiFetch("/mst/exams").then((r) => (r.ok ? r.json() : [])),
-      apiFetch("/faculty").then((r) => (r.ok ? r.json() : [])),
-      apiFetch("/rooms").then((r) => (r.ok ? r.json() : [])),
+      apiFetch("/mst/exams", { bypassCache: true }).then((r) => (r.ok ? r.json() : [])),
+      apiFetch("/faculty", { bypassCache: true }).then((r) => (r.ok ? r.json() : [])),
+      apiFetch("/rooms", { bypassCache: true }).then((r) => (r.ok ? r.json() : [])),
     ])
       .then(([e, f, r]) => {
         setExams(e)
         setFacultyList(f)
         setRooms(r)
         if (e.length > 0) {
-          setSelectedExams(e.map((x: Exam) => x.id))
-          setActiveExamId(e[0].id)
+          setSelectedExams((prev) => (prev.length > 0 ? prev : e.map((x: Exam) => x.id)))
+          setActiveExamId((prev) => prev ?? e[0].id)
         }
       })
       .catch(() => {})
@@ -122,18 +142,27 @@ export default function DutiesPage() {
   // Load active duties for the selected exam
   const loadActiveDuties = useCallback(async (id: number) => {
     if (authLoading || !session) return
-    setLoadingActive(true)
+    const endpoint = `/mst/duties/${id}`
+    const cached = getCachedJson<ActiveDuty[] | ActiveDuty>(endpoint)
+    if (cached) {
+      setActiveDuties(Array.isArray(cached) ? cached : [cached])
+      setLoadingActive(false)
+    } else {
+      setLoadingActive(true)
+    }
     try {
-      const res = await apiFetch(`/mst/duties/${id}`)
+      const res = await apiFetch(endpoint, { bypassCache: true })
       if (res.ok) {
         const data = await res.json()
         setActiveDuties(Array.isArray(data) ? data : (data ? [data] : []))
-      } else {
+      } else if (!cached) {
         setActiveDuties([])
       }
     } catch {
-      setActiveDuties([])
-      toast({ title: "Failed to load active duties", variant: "destructive" })
+      if (!cached) {
+        setActiveDuties([])
+        toast({ title: "Failed to load active duties", variant: "destructive" })
+      }
     } finally {
       setLoadingActive(false)
     }

@@ -4,6 +4,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react'
 import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '@/lib/supabase/client'
 import { useRouter, usePathname } from 'next/navigation'
+import { getApiBaseUrl, invalidateApiCache, setCachedAccessToken } from '@/lib/api'
 
 export interface DemoAccount {
   email: string
@@ -37,7 +38,51 @@ const AuthContext = createContext<AuthContextType>({
 })
 
 const PUBLIC_ROUTES = ['/login']
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+const AUTH_STATUS_CACHE_KEY = 'eduduty_auth_status'
+
+interface StoredDemoSession {
+  access_token: string
+  expires_at: number
+  user: {
+    id: string
+    email: string
+    faculty_id?: number | null
+    user_metadata?: {
+      name?: string
+      role?: string
+      faculty_id?: number | null
+    }
+  }
+  role: string
+}
+
+let cachedAuthStatus: { demo_auth_enabled: boolean; demo_accounts: DemoAccount[] } | null = null
+
+function readValidDemoSession(): StoredDemoSession | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const stored = localStorage.getItem('eduduty_auth_session')
+    if (!stored) return null
+    const parsed = JSON.parse(stored) as StoredDemoSession
+    if (parsed?.access_token && parsed?.expires_at && parsed.expires_at > Date.now()) {
+      return parsed
+    }
+    localStorage.removeItem('eduduty_auth_session')
+  } catch {
+    // ignore corrupted local storage
+  }
+  return null
+}
+
+function buildDemoSessionObj(parsed: StoredDemoSession): Session {
+  return {
+    access_token: parsed.access_token,
+    token_type: 'bearer',
+    expires_in: Math.floor((parsed.expires_at - Date.now()) / 1000),
+    expires_at: parsed.expires_at,
+    user: parsed.user,
+  } as unknown as Session
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
@@ -50,12 +95,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter()
   const pathname = usePathname()
 
-  // 1. Fetch authentication status (checks if dev demo auth is enabled on backend)
+  // 1. Fetch authentication status only on /login (and cache it in memory + sessionStorage)
   useEffect(() => {
-    fetch(`${API_BASE}/auth/status`)
+    if (pathname !== '/login') return
+
+    if (cachedAuthStatus) {
+      setDemoAuthAvailable(Boolean(cachedAuthStatus.demo_auth_enabled))
+      setDemoAccounts(cachedAuthStatus.demo_accounts || [])
+      return
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = sessionStorage.getItem(AUTH_STATUS_CACHE_KEY)
+        if (cached) {
+          const parsed = JSON.parse(cached)
+          cachedAuthStatus = parsed
+          setDemoAuthAvailable(Boolean(parsed.demo_auth_enabled))
+          setDemoAccounts(parsed.demo_accounts || [])
+          return
+        }
+      } catch {
+        // ignore sessionStorage error
+      }
+    }
+
+    let cancelled = false
+    fetch(`${getApiBaseUrl()}/auth/status`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data) {
+        if (!cancelled && data) {
+          cachedAuthStatus = data
+          try {
+            sessionStorage.setItem(AUTH_STATUS_CACHE_KEY, JSON.stringify(data))
+          } catch {
+            // ignore storage quota errors
+          }
           setDemoAuthAvailable(Boolean(data.demo_auth_enabled))
           setDemoAccounts(data.demo_accounts || [])
         }
@@ -63,111 +138,84 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       .catch(() => {
         // Backend not reachable yet or offline
       })
-  }, [])
 
-  // 2. Initial session resolution
+    return () => {
+      cancelled = true
+    }
+  }, [pathname])
+
+  // 2. Initial session resolution (synchronously hydrate valid demo session first)
   useEffect(() => {
-    let resolved = false
+    const apiBase = getApiBaseUrl()
+    const demo = readValidDemoSession()
 
-    // A. Check Supabase native session
-    supabase.auth.getSession().then(async ({ data: { session: sbSession } }) => {
-      if (sbSession?.user) {
-        setSession(sbSession)
-        setUser(sbSession.user)
-        let resolvedRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
-        let resolvedFacId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
-        try {
-          const meRes = await fetch(`${API_BASE}/auth/me`, {
-            headers: { Authorization: `Bearer ${sbSession.access_token}` },
-          })
-          if (meRes.ok) {
-            const me = await meRes.json()
-            if (me?.role) resolvedRole = me.role
-            resolvedFacId = me?.faculty_id ?? resolvedFacId
-          }
-        } catch {
-          // Fallback to authoritative app_metadata claims if backend is unreachable during boot
-        }
-        setRole(resolvedRole)
-        setFacultyId(resolvedFacId)
-        resolved = true
-        setLoading(false)
-        return
-      }
-
-      // B. Fallback to stored dev demo session
-      if (typeof window !== 'undefined') {
-        try {
-          const stored = localStorage.getItem('eduduty_auth_session')
-          if (stored) {
-            const parsed = JSON.parse(stored)
-            if (parsed.expires_at && parsed.expires_at > Date.now()) {
-              setUser(parsed.user as User)
-              setSession({
-                access_token: parsed.access_token,
-                token_type: 'bearer',
-                expires_in: Math.floor((parsed.expires_at - Date.now()) / 1000),
-                expires_at: parsed.expires_at,
-                user: parsed.user,
-              } as unknown as Session)
-              setRole(parsed.role)
-              const facId = parsed.user?.faculty_id ?? parsed.user?.user_metadata?.faculty_id ?? null
-              setFacultyId(facId)
-              resolved = true
-            } else {
-              localStorage.removeItem('eduduty_auth_session')
+    if (demo) {
+      setCachedAccessToken(demo.access_token, demo.expires_at)
+      setUser(demo.user as unknown as User)
+      setSession(buildDemoSessionObj(demo))
+      setRole(demo.role)
+      const facId = demo.user?.faculty_id ?? demo.user?.user_metadata?.faculty_id ?? null
+      setFacultyId(facId)
+      setLoading(false)
+    } else {
+      // Check Supabase native session only when no active demo session exists
+      supabase.auth.getSession().then(async ({ data: { session: sbSession } }) => {
+        if (sbSession?.user) {
+          setCachedAccessToken(
+            sbSession.access_token,
+            sbSession.expires_at ? sbSession.expires_at * 1000 : undefined
+          )
+          setSession(sbSession)
+          setUser(sbSession.user)
+          let resolvedRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
+          let resolvedFacId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
+          try {
+            const meRes = await fetch(`${apiBase}/auth/me`, {
+              headers: { Authorization: `Bearer ${sbSession.access_token}` },
+            })
+            if (meRes.ok) {
+              const me = await meRes.json()
+              if (me?.role) resolvedRole = me.role
+              resolvedFacId = me?.faculty_id ?? resolvedFacId
             }
+          } catch {
+            // Fallback to authoritative app_metadata claims if backend is unreachable during boot
           }
-        } catch {
-          // ignore corrupted local storage
+          setRole(resolvedRole)
+          setFacultyId(resolvedFacId)
+          setLoading(false)
+          return
         }
-      }
 
-      if (!resolved) {
+        setCachedAccessToken(null, 0)
         setSession(null)
         setUser(null)
         setRole(null)
         setFacultyId(null)
-      }
-      setLoading(false)
-    }).catch(() => {
-      // Supabase client failure fallback to local storage
-      if (typeof window !== 'undefined') {
-        try {
-          const stored = localStorage.getItem('eduduty_auth_session')
-          if (stored) {
-            const parsed = JSON.parse(stored)
-            if (parsed.expires_at && parsed.expires_at > Date.now()) {
-              setUser(parsed.user as User)
-              setSession({
-                access_token: parsed.access_token,
-                token_type: 'bearer',
-                expires_in: Math.floor((parsed.expires_at - Date.now()) / 1000),
-                expires_at: parsed.expires_at,
-                user: parsed.user,
-              } as unknown as Session)
-              setRole(parsed.role)
-              const facId = parsed.user?.faculty_id ?? parsed.user?.user_metadata?.faculty_id ?? null
-              setFacultyId(facId)
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-      setLoading(false)
-    })
+        setLoading(false)
+      }).catch(() => {
+        setLoading(false)
+      })
+    }
 
-    // C. Listen for Supabase auth state changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, sbSession) => {
+    // Listen for Supabase auth state changes
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, sbSession) => {
       if (sbSession?.user) {
+        if (event === 'SIGNED_IN') {
+          localStorage.removeItem('eduduty_auth_session')
+          invalidateApiCache()
+        }
+        setCachedAccessToken(
+          sbSession.access_token,
+          sbSession.expires_at ? sbSession.expires_at * 1000 : undefined
+        )
         setSession(sbSession)
         setUser(sbSession.user)
         const userRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
         setRole(userRole)
         const facId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
         setFacultyId(facId)
-        fetch(`${API_BASE}/auth/me`, {
+        fetch(`${apiBase}/auth/me`, {
           headers: { Authorization: `Bearer ${sbSession.access_token}` },
         })
           .then((r) => (r.ok ? r.json() : null))
@@ -177,9 +225,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           })
           .catch(() => {})
       } else {
-        // If not a demo session, clear state
-        const stored = localStorage.getItem('eduduty_auth_session')
-        if (!stored) {
+        // If not an active demo session, clear state
+        if (!readValidDemoSession()) {
+          setCachedAccessToken(null, 0)
+          invalidateApiCache()
           setSession(null)
           setUser(null)
           setRole(null)
@@ -206,7 +255,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // 4. Sign-in with development demo account (strictly calls server /auth/demo-login)
   const loginWithDemo = async (email: string) => {
-    const res = await fetch(`${API_BASE}/auth/demo-login`, {
+    const res = await fetch(`${getApiBaseUrl()}/auth/demo-login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
@@ -218,7 +267,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const data = await res.json()
-    const demoSession = {
+    const demoSession: StoredDemoSession = {
       access_token: data.access_token,
       expires_at: Date.now() + (data.expires_in * 1000),
       user: {
@@ -234,17 +283,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       role: data.user.role,
     }
 
+    invalidateApiCache()
+    setCachedAccessToken(data.access_token, demoSession.expires_at)
     localStorage.setItem('eduduty_auth_session', JSON.stringify(demoSession))
     document.cookie = `sb-access-token=${data.access_token}; path=/; max-age=${data.expires_in}; SameSite=Lax`
 
     setUser(demoSession.user as unknown as User)
-    setSession({
-      access_token: data.access_token,
-      token_type: 'bearer',
-      expires_in: data.expires_in,
-      expires_at: demoSession.expires_at,
-      user: demoSession.user,
-    } as unknown as Session)
+    setSession(buildDemoSessionObj(demoSession))
     setRole(data.user.role)
     setFacultyId(data.user.faculty_id ?? null)
     router.push('/dashboard')
@@ -257,6 +302,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    setCachedAccessToken(null, 0)
+    invalidateApiCache()
     localStorage.removeItem('eduduty_auth_session')
     document.cookie = 'sb-access-token=; path=/; max-age=0'
     setUser(null)

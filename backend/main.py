@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Body, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -16,7 +17,6 @@ import json
 import zipfile
 from difflib import SequenceMatcher
 import datetime as _dt
-import pandas as pd
 
 from database import engine, get_db, get_ai_db, is_production_env
 import models, schemas, crud
@@ -35,9 +35,6 @@ from api.dependencies import (
 
 
 validate_production_env()
-
-if not is_production_env():
-    models.Base.metadata.create_all(bind=engine)
 
 # ── Read-only view for the AI + reporting (works on SQLite and Postgres) ──────
 _FOLLOW_UP_VIEW_BODY = """
@@ -63,75 +60,129 @@ LEFT JOIN mst_exams e1 ON e1.id = fs.mst_1_exam_id
 LEFT JOIN mst_exams e2 ON e2.id = fs.mst_2_exam_id
 """
 
+_AI_VIEW_DEFS = {
+    "v_vt_follow_up_status": _FOLLOW_UP_VIEW_BODY,
+    "ai_eligibility_summary": """
+        SELECT c.name AS class_name, c.year AS class_year, e.label AS mst_label, e.id AS mst_exam_id,
+        SUM(CASE WHEN me.status = 'Eligible' THEN 1 ELSE 0 END) AS eligible_count,
+        SUM(CASE WHEN me.status = 'Not eligible' THEN 1 ELSE 0 END) AS ineligible_count,
+        SUM(CASE WHEN me.status = 'Missing' THEN 1 ELSE 0 END) AS missing_count
+        FROM mst_eligibility me
+        JOIN students s ON s.id = me.student_id
+        JOIN classes c ON c.id = s.class_id
+        JOIN mst_exams e ON e.id = me.mst_exam_id
+        GROUP BY c.name, c.year, e.id, e.label
+    """,
+    "ai_attendance_summary": """
+        SELECT c.name AS class_name, c.year AS class_year, s.roll_number, s.name AS student_name,
+        me.overall_pct, me.lowest_subject_pct,
+        me.mst_exam_id, e.label AS mst_label
+        FROM mst_eligibility me
+        JOIN students s ON s.id = me.student_id
+        JOIN classes c ON c.id = s.class_id
+        LEFT JOIN mst_exams e ON e.id = me.mst_exam_id
+    """,
+    "ai_vt_candidates": """
+        SELECT c.name AS class_name, c.year AS class_year, s.roll_number, s.name AS student_name,
+        CASE WHEN fs.mst_1_appeared IS NULL THEN 'Missing' WHEN fs.mst_1_appeared THEN 'Present' ELSE 'Absent' END AS mst1_status,
+        CASE WHEN fs.mst_2_appeared IS NULL THEN 'Missing' WHEN fs.mst_2_appeared THEN 'Present' ELSE 'Absent' END AS mst2_status
+        FROM follow_up_statuses fs
+        JOIN students s ON s.id = fs.student_id
+        JOIN classes c ON c.id = s.class_id
+    """,
+    "ai_duty_roster": """
+        SELECT e.label AS mst_label, e.exam_date, r.room_number, f.name AS faculty_name, d.status AS duty_status
+        FROM invigilation_duties d
+        JOIN mst_exams e ON e.id = d.mst_exam_id
+        JOIN rooms r ON r.id = d.room_id
+        LEFT JOIN faculty f ON f.id = d.faculty_id
+    """,
+}
+
+
 def _ensure_ai_views():
     try:
-        views = {
-            "v_vt_follow_up_status": _FOLLOW_UP_VIEW_BODY,
-            "ai_eligibility_summary": """
-                SELECT c.name AS class_name, c.year AS class_year, e.label AS mst_label, e.id AS mst_exam_id,
-                SUM(CASE WHEN me.status = 'Eligible' THEN 1 ELSE 0 END) AS eligible_count,
-                SUM(CASE WHEN me.status = 'Not eligible' THEN 1 ELSE 0 END) AS ineligible_count,
-                SUM(CASE WHEN me.status = 'Missing' THEN 1 ELSE 0 END) AS missing_count
-                FROM mst_eligibility me
-                JOIN students s ON s.id = me.student_id
-                JOIN classes c ON c.id = s.class_id
-                JOIN mst_exams e ON e.id = me.mst_exam_id
-                GROUP BY c.name, c.year, e.id, e.label
-            """,
-            "ai_attendance_summary": """
-                SELECT c.name AS class_name, c.year AS class_year, s.roll_number, s.name AS student_name,
-                me.overall_pct, me.lowest_subject_pct,
-                me.mst_exam_id, e.label AS mst_label
-                FROM mst_eligibility me
-                JOIN students s ON s.id = me.student_id
-                JOIN classes c ON c.id = s.class_id
-                LEFT JOIN mst_exams e ON e.id = me.mst_exam_id
-            """,
-            "ai_vt_candidates": """
-                SELECT c.name AS class_name, c.year AS class_year, s.roll_number, s.name AS student_name,
-                CASE WHEN fs.mst_1_appeared IS NULL THEN 'Missing' WHEN fs.mst_1_appeared THEN 'Present' ELSE 'Absent' END AS mst1_status,
-                CASE WHEN fs.mst_2_appeared IS NULL THEN 'Missing' WHEN fs.mst_2_appeared THEN 'Present' ELSE 'Absent' END AS mst2_status
-                FROM follow_up_statuses fs
-                JOIN students s ON s.id = fs.student_id
-                JOIN classes c ON c.id = s.class_id
-            """,
-            "ai_duty_roster": """
-                SELECT e.label AS mst_label, e.exam_date, r.room_number, f.name AS faculty_name, d.status AS duty_status
-                FROM invigilation_duties d
-                JOIN mst_exams e ON e.id = d.mst_exam_id
-                JOIN rooms r ON r.id = d.room_id
-                LEFT JOIN faculty f ON f.id = d.faculty_id
-            """
-        }
-        with engine.begin() as conn:
-            for vname, vbody in views.items():
-                if engine.dialect.name == "sqlite":
-                    conn.execute(models.text(f"DROP VIEW IF EXISTS {vname}"))
-                    conn.execute(models.text(f"CREATE VIEW {vname} AS {vbody}"))
-                else:
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as conn:
+                existing_views = {
+                    row[0]
+                    for row in conn.execute(
+                        models.text("SELECT name FROM sqlite_master WHERE type='view'")
+                    ).fetchall()
+                }
+            missing_views = {k: v for k, v in _AI_VIEW_DEFS.items() if k not in existing_views}
+            if not missing_views:
+                return
+            with engine.begin() as conn:
+                for vname, vbody in missing_views.items():
+                    conn.execute(models.text(f"CREATE VIEW IF NOT EXISTS {vname} AS {vbody}"))
+        else:
+            with engine.begin() as conn:
+                for vname, vbody in _AI_VIEW_DEFS.items():
                     conn.execute(models.text(f"CREATE OR REPLACE VIEW {vname} AS {vbody}"))
     except Exception as exc:
         print(f"warning: could not create views: {exc}", flush=True)
 
+
+def _run_dev_startup_db_init():
+    """Initialize dev DB tables, AI views, and migrations, skipping redundant DDL when already present."""
+    if engine.dialect.name == "sqlite":
+        existing_tables: set[str] = set()
+        existing_views: set[str] = set()
+        existing_indexes: set[str] = set()
+        with engine.connect() as conn:
+            for obj_type, obj_name in conn.execute(
+                models.text("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'index')")
+            ).fetchall():
+                if obj_type == "table":
+                    existing_tables.add(obj_name)
+                elif obj_type == "view":
+                    existing_views.add(obj_name)
+                elif obj_type == "index":
+                    existing_indexes.add(obj_name)
+
+        expected_tables = set(models.Base.metadata.tables.keys())
+        had_attendance_records = "attendance_records" in existing_tables
+        if not expected_tables.issubset(existing_tables):
+            models.Base.metadata.create_all(bind=engine)
+
+        if not set(_AI_VIEW_DEFS.keys()).issubset(existing_views):
+            _ensure_ai_views()
+
+        expected_indexes = {
+            "uq_mst_eligibility_student_exam",
+            "uq_mst_attempt_student_exam",
+            "uq_faculty_abbreviation",
+        }
+        if not expected_indexes.issubset(existing_indexes):
+            try:
+                from migrate_unique_constraints import run_unique_constraint_migration
+                run_unique_constraint_migration(engine)
+            except Exception as exc:
+                print(f"warning: unique constraint migration: {exc}", flush=True)
+
+        if had_attendance_records:
+            try:
+                with engine.connect() as _mc:
+                    _col_names = [row[1] for row in _mc.execute(models.text("PRAGMA table_info(attendance_records)")).fetchall()]
+                    if "batch_label" not in _col_names:
+                        _mc.execute(models.text("ALTER TABLE attendance_records ADD COLUMN batch_label VARCHAR(100)"))
+                        _mc.commit()
+                        print("Migration: added batch_label to attendance_records", flush=True)
+            except Exception as _me:
+                print(f"warning: column migration: {_me}", flush=True)
+    else:
+        models.Base.metadata.create_all(bind=engine)
+        _ensure_ai_views()
+        try:
+            from migrate_unique_constraints import run_unique_constraint_migration
+            run_unique_constraint_migration(engine)
+        except Exception as exc:
+            print(f"warning: unique constraint migration: {exc}", flush=True)
+
+
 if not is_production_env():
-    _ensure_ai_views()
-
-    try:
-        from migrate_unique_constraints import run_unique_constraint_migration
-        run_unique_constraint_migration(engine)
-    except Exception as exc:
-        print(f"warning: unique constraint migration: {exc}", flush=True)
-
-    # ── Column migrations (safe – only add if not present) ─────────────────────────
-    try:
-        with engine.connect() as _mc:
-            _col_names = [row[1] for row in _mc.execute(models.text("PRAGMA table_info(attendance_records)")).fetchall()]
-            if "batch_label" not in _col_names:
-                _mc.execute(models.text("ALTER TABLE attendance_records ADD COLUMN batch_label VARCHAR(100)"))
-                _mc.commit()
-                print("Migration: added batch_label to attendance_records", flush=True)
-    except Exception as _me:
-        print(f"warning: column migration: {_me}", flush=True)
+    _run_dev_startup_db_init()
 
 app = FastAPI(title="MST Operations Portal API")
 
@@ -144,12 +195,14 @@ cors_origins = [o.strip() for o in cors_origins_raw.split(",") if o.strip() and 
 if not cors_origins:
     cors_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    max_age=3600,
 )
 
 @app.on_event("startup")
@@ -303,8 +356,12 @@ def demo_login(req: DemoLoginRequest, db: Session = Depends(get_db)):
 
 def _to_int(v) -> int:
     try:
-        if v is None or (isinstance(v, float) and pd.isna(v)):
+        if v is None:
             return 0
+        if isinstance(v, float):
+            import pandas as pd
+            if pd.isna(v):
+                return 0
         s = str(v).strip()
         if not s or s.lower() == "nan":
             return 0
@@ -750,6 +807,8 @@ async def upload_attendance(
         except zipfile.BadZipFile:
             raise HTTPException(status_code=400, detail="Invalid or corrupt Excel ZIP archive.")
 
+    import pandas as pd
+
     try:
         xls = pd.ExcelFile(io.BytesIO(bytes(contents)))
     except Exception:
@@ -1083,6 +1142,30 @@ def dashboard_stats(
 
     logs = db.query(models.AuditLog)\
         .order_by(models.AuditLog.changed_at.desc()).limit(8).all()
+
+    override_elig_ids = [
+        log.record_id
+        for log in logs
+        if log.table_name == "mst_eligibility" and log.field_changed == "override" and log.record_id is not None
+    ]
+    elig_by_id = (
+        {
+            e.id: e
+            for e in db.query(models.MstEligibility)
+            .filter(models.MstEligibility.id.in_(override_elig_ids))
+            .all()
+        }
+        if override_elig_ids
+        else {}
+    )
+    student_by_id = {s.id: s for s in students}
+    missing_student_ids = {
+        e.student_id for e in elig_by_id.values() if e.student_id not in student_by_id
+    }
+    if missing_student_ids:
+        for s in db.query(models.Student).filter(models.Student.id.in_(missing_student_ids)).all():
+            student_by_id[s.id] = s
+
     activity = []
     # changed_at is stored as naive UTC (utcnow) — mark it so browsers parse it right
     def ts(dt):
@@ -1097,8 +1180,8 @@ def dashboard_stats(
                 "at": at,
             })
         elif log.table_name == "mst_eligibility" and log.field_changed == "override":
-            e = db.query(models.MstEligibility).filter_by(id=log.record_id).first()
-            s = db.query(models.Student).filter_by(id=e.student_id).first() if e else None
+            e = elig_by_id.get(log.record_id)
+            s = student_by_id.get(e.student_id) if e else None
             who = f"roll {s.roll_number}" if s else f"record {log.record_id}"
             action = "approved" if log.new_value == "True" else "revoked"
             activity.append({
@@ -2218,6 +2301,8 @@ def export_follow_up_excel(
         "Overridden": "Yes" if f.override else "No",
         "Override Reason": f.override_reason or "",
     } for f, s, cname in rows]
+    import pandas as pd
+
     df = pd.DataFrame(data, columns=[
         "Roll Number", "Name", "Class", "MST-1", "MST-2",
         "Calculated", "Final", "Overridden", "Override Reason"])

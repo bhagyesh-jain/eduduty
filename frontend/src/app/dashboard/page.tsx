@@ -12,7 +12,7 @@ import {
   Trash2, RefreshCw, Server, Shield, Calendar, BookOpen, Eye
 } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
-import { apiFetch, getApiErrorMessage } from "@/lib/api"
+import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 import { cn } from "@/lib/utils"
 
@@ -121,16 +121,20 @@ function StatCard({
 
 export default function Dashboard() {
   const { user, session, loading: authLoading, role, facultyId } = useAuth()
-  const [stats, setStats] = useState<Stats | null>(null)
+  const [stats, setStats] = useState<Stats | null>(() => getCachedJson<Stats>("/dashboard/stats"))
   const [error, setError] = useState(false)
   const [resetting, setResetting] = useState(false)
-  const [exams, setExams] = useState<MstExam[]>([])
-  const [followUpStats, setFollowUpStats] = useState<FollowUpStats | null>(null)
+  const [exams, setExams] = useState<MstExam[]>(() => getCachedJson<MstExam[]>("/mst/exams") ?? [])
+  const [followUpStats, setFollowUpStats] = useState<FollowUpStats | null>(() => getCachedJson<FollowUpStats>("/follow-up/stats"))
   const [myDuties, setMyDuties] = useState<DutyItem[]>([])
   const [myTimetable, setMyTimetable] = useState<TimetableSlot[]>([])
-  const [aiHealth, setAiHealth] = useState<{ ready: boolean; status?: string; active_provider?: string | null } | null>(null)
-  const [sysHealth, setSysHealth] = useState<{ environment?: string; database_dialect?: string } | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [aiHealth, setAiHealth] = useState<{ ready: boolean; status?: string; active_provider?: string | null } | null>(
+    () => getCachedJson<{ ready: boolean; status?: string; active_provider?: string | null }>("/ai/health")
+  )
+  const [sysHealth, setSysHealth] = useState<{ environment?: string; database_dialect?: string } | null>(
+    () => getCachedJson<{ environment?: string; database_dialect?: string }>("/health")
+  )
+  const [loading, setLoading] = useState(() => !getCachedJson<Stats>("/dashboard/stats"))
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const { toast } = useToast()
 
@@ -139,7 +143,7 @@ export default function Dashboard() {
       return
     }
     try {
-      const r = await apiFetch("/dashboard/stats")
+      const r = await apiFetch("/dashboard/stats", { bypassCache: true })
       if (!r.ok) {
         const msg = await getApiErrorMessage(r, "Could not load dashboard statistics")
         throw new Error(msg)
@@ -161,10 +165,62 @@ export default function Dashboard() {
     let isMounted = true
 
     async function loadDashboardData() {
-      setLoading(true)
+      const cachedStats = getCachedJson<Stats>("/dashboard/stats")
+      const cachedExams = getCachedJson<MstExam[]>("/mst/exams")
+      const cachedFollowUp = getCachedJson<FollowUpStats>("/follow-up/stats")
+      const cachedAi = getCachedJson<{ ready: boolean; status?: string; active_provider?: string | null }>("/ai/health")
+      const cachedSys = getCachedJson<{ environment?: string; database_dialect?: string }>("/health")
+
+      if (cachedStats) {
+        setStats(cachedStats)
+        setError(false)
+        setLoading(false)
+      } else {
+        setLoading(true)
+      }
+      if (cachedExams) setExams(cachedExams)
+      if (cachedFollowUp) setFollowUpStats(cachedFollowUp)
+      if (cachedAi) setAiHealth(cachedAi)
+      if (cachedSys) setSysHealth(cachedSys)
+
+      if (role === "FACULTY" && facultyId != null && cachedExams) {
+        const cachedDuties = cachedExams.flatMap((exam) => {
+          const list = getCachedJson<DutyItem[]>(`/mst/duties/${exam.id}`) ?? []
+          return list
+            .filter((d) => d.faculty_id === facultyId)
+            .map((d) => ({ ...d, exam_label: exam.label, exam_date: exam.exam_date, time_slot: exam.time_slot }))
+        })
+        if (cachedDuties.length > 0) setMyDuties(cachedDuties)
+
+        const cachedClasses = getCachedJson<{ id: number }[]>("/classes")
+        if (cachedClasses) {
+          const cachedSlots = cachedClasses.flatMap((c) =>
+            (getCachedJson<TimetableSlot[]>(`/timetable/class/${c.id}`) ?? []).filter((s) => s.faculty_id === facultyId)
+          )
+          if (cachedSlots.length > 0) setMyTimetable(cachedSlots)
+        }
+      }
+
       try {
-        // 1. Core Statistics (accessible to all authenticated roles)
-        const statsRes = await apiFetch("/dashboard/stats")
+        const isAdminOrCoord = role === "EXAM_COORDINATOR" || role === "SUPER_ADMIN" || role === "ADMIN"
+        const isSuperAdmin = role === "SUPER_ADMIN"
+        const revalidateOpts = { bypassCache: true }
+
+        // 1-3. Parallelize core stats, exams, and role-specific health/follow-up endpoints
+        const [statsRes, examsRes, followUpData, aiHealthData, sysHealthData] = await Promise.all([
+          apiFetch("/dashboard/stats", revalidateOpts),
+          apiFetch("/mst/exams", revalidateOpts),
+          isAdminOrCoord
+            ? apiFetch("/follow-up/stats", revalidateOpts).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+            : Promise.resolve(null),
+          isSuperAdmin
+            ? apiFetch("/ai/health", revalidateOpts).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+            : Promise.resolve(null),
+          isSuperAdmin
+            ? apiFetch("/health", revalidateOpts).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+            : Promise.resolve(null),
+        ])
+
         if (!statsRes.ok) {
           const msg = await getApiErrorMessage(statsRes, "Could not load dashboard statistics")
           throw new Error(msg)
@@ -175,40 +231,17 @@ export default function Dashboard() {
           setError(false)
         }
 
-        // 2. Fetch Exams List
-        const examsRes = await apiFetch("/mst/exams")
         let examsData: MstExam[] = []
         if (examsRes.ok) {
           examsData = await examsRes.json()
           if (isMounted) setExams(examsData)
         }
 
-        // 3. Role-specific supplementary fetches
-        if (role === "EXAM_COORDINATOR" || role === "SUPER_ADMIN" || role === "ADMIN") {
-          apiFetch("/follow-up/stats")
-            .then((r) => (r.ok ? r.json() : null))
-            .then((data) => {
-              if (isMounted && data) setFollowUpStats(data)
-            })
-            .catch(() => {})
+        if (isMounted && followUpData) setFollowUpStats(followUpData)
+        if (isMounted && aiHealthData) setAiHealth(aiHealthData)
+        if (isMounted && sysHealthData) setSysHealth(sysHealthData)
 
-          if (role === "SUPER_ADMIN") {
-            apiFetch("/ai/health")
-              .then((r) => (r.ok ? r.json() : null))
-              .then((data) => {
-                if (isMounted && data) setAiHealth(data)
-              })
-              .catch(() => {})
-            apiFetch("/health")
-              .then((r) => (r.ok ? r.json() : null))
-              .then((data) => {
-                if (isMounted && data) setSysHealth(data)
-              })
-              .catch(() => {})
-          }
-        }
-
-        // 4. Faculty-specific duties and timetable (requires linked facultyId)
+        // 4. Faculty-specific duties and timetable (parallelized across exams & classes)
         if (role === "FACULTY") {
           if (facultyId == null) {
             if (isMounted) {
@@ -216,49 +249,50 @@ export default function Dashboard() {
               setMyTimetable([])
             }
           } else {
-            const allDuties: DutyItem[] = []
-            for (const exam of examsData) {
-              try {
-                const dRes = await apiFetch(`/mst/duties/${exam.id}`)
-                if (dRes.ok) {
-                  const dutiesList: DutyItem[] = await dRes.json()
-                  for (const d of dutiesList) {
-                    if (d.faculty_id === facultyId) {
-                      allDuties.push({
+            const [dutiesPerExam, classesRes] = await Promise.all([
+              Promise.all(
+                examsData.map(async (exam) => {
+                  try {
+                    const dRes = await apiFetch(`/mst/duties/${exam.id}`, revalidateOpts)
+                    if (!dRes.ok) return [] as DutyItem[]
+                    const dutiesList: DutyItem[] = await dRes.json()
+                    return dutiesList
+                      .filter((d) => d.faculty_id === facultyId)
+                      .map((d) => ({
                         ...d,
                         exam_label: exam.label,
                         exam_date: exam.exam_date,
                         time_slot: exam.time_slot,
-                      })
-                    }
+                      }))
+                  } catch {
+                    return [] as DutyItem[]
                   }
-                }
-              } catch {
-                // Ignore single-exam duty fetch errors
-              }
-            }
-            if (isMounted) setMyDuties(allDuties)
+                })
+              ),
+              apiFetch("/classes", revalidateOpts).catch(() => null),
+            ])
 
-            try {
-              const classesRes = await apiFetch("/classes")
-              if (classesRes.ok) {
-                const classesList = await classesRes.json()
-                const slots: TimetableSlot[] = []
-                for (const c of classesList) {
-                  const ttRes = await apiFetch(`/timetable/class/${c.id}`)
-                  if (ttRes.ok) {
-                    const ttData: TimetableSlot[] = await ttRes.json()
-                    for (const slot of ttData) {
-                      if (slot.faculty_id === facultyId) {
-                        slots.push(slot)
-                      }
+            if (isMounted) setMyDuties(dutiesPerExam.flat())
+
+            if (classesRes && classesRes.ok) {
+              try {
+                const classesList: { id: number }[] = await classesRes.json()
+                const slotsPerClass = await Promise.all(
+                  classesList.map(async (c) => {
+                    try {
+                      const ttRes = await apiFetch(`/timetable/class/${c.id}`, revalidateOpts)
+                      if (!ttRes.ok) return [] as TimetableSlot[]
+                      const ttData: TimetableSlot[] = await ttRes.json()
+                      return ttData.filter((slot) => slot.faculty_id === facultyId)
+                    } catch {
+                      return [] as TimetableSlot[]
                     }
-                  }
-                }
-                if (isMounted) setMyTimetable(slots)
+                  })
+                )
+                if (isMounted) setMyTimetable(slotsPerClass.flat())
+              } catch {
+                // Ignore timetable auxiliary error
               }
-            } catch {
-              // Ignore timetable auxiliary error
             }
           }
         }
@@ -275,10 +309,11 @@ export default function Dashboard() {
     }
 
     loadDashboardData()
-    // Periodic poll to keep stats fresh and auto-reconnect while authenticated
+    // Periodic poll every 15s (skipped when tab is hidden)
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return
       loadStats()
-    }, 4000)
+    }, 15000)
 
     return () => {
       isMounted = false

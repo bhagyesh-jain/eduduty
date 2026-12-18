@@ -36,8 +36,6 @@ load_dotenv()
 
 from sqlalchemy.orm import Session
 from sqlalchemy import text
-import sqlglot
-from sqlglot import exp
 
 import models
 import crud
@@ -289,6 +287,9 @@ def _validate_read_sql(sql: str) -> str:
     upper_raw = raw.upper()
     if re.search(r"\b(PRAGMA|ATTACH)\b", upper_raw):
         raise ValueError("PRAGMA and ATTACH commands are forbidden.")
+
+    import sqlglot
+    from sqlglot import exp
 
     try:
         tokens = sqlglot.tokenize(stripped)

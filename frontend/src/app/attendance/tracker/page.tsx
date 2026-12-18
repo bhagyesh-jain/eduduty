@@ -18,7 +18,7 @@ import {
   ServerOff, Plus, GraduationCap, Sparkles, Search, Printer,
   Building2, ChevronRight, Check
 } from "lucide-react"
-import { apiFetchJson as api, openAuthenticatedFile } from "@/lib/api"
+import { apiFetchJson as api, getCachedJson, openAuthenticatedFile } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 
 type Exam = { id: number; label: string; exam_date: string | null; time_slot: string | null; class_id: number | null; class_name?: string | null; year?: number | null; display_name?: string | null }
@@ -136,14 +136,31 @@ function StudentRow({
 export default function SeatingTrackerPage() {
   const { toast } = useToast()
   const { session, loading: authLoading } = useAuth()
-  const [exams, setExams] = useState<Exam[]>([])
-  const [examId, setExamId] = useState<number | null>(null)
-  const [rooms, setRooms] = useState<Room[]>([])
-  const [classes, setClasses] = useState<ClassInfo[]>([])
-  const [seating, setSeating] = useState<RoomSeating[]>([])
-  const [marks, setMarks] = useState<Record<number, Mark>>({})
-  const [faculty, setFaculty] = useState<FacultyStatus[]>([])
-  const [duties, setDuties] = useState<Duty[]>([])
+  const initialExams = getCachedJson<Exam[]>("/mst/exams") ?? []
+  const initialRooms = getCachedJson<Room[]>("/rooms") ?? []
+  const initialClasses = getCachedJson<ClassInfo[]>("/classes") ?? []
+  const initialExamId = initialExams.length > 0 ? initialExams[0].id : null
+  const initialSeating = initialExamId != null ? getCachedJson<RoomSeating[]>(`/mst/seating/${initialExamId}`) : null
+  const initialAtt = initialExamId != null ? getCachedJson<{ student_id: number; status: string }[]>(`/mst/attendance/${initialExamId}`) : null
+
+  const [exams, setExams] = useState<Exam[]>(initialExams)
+  const [examId, setExamId] = useState<number | null>(initialExamId)
+  const [rooms, setRooms] = useState<Room[]>(initialRooms)
+  const [classes, setClasses] = useState<ClassInfo[]>(initialClasses)
+  const [seating, setSeating] = useState<RoomSeating[]>(initialSeating ?? [])
+  const [marks, setMarks] = useState<Record<number, Mark>>(() => {
+    const m: Record<number, Mark> = {}
+    if (initialAtt) {
+      for (const a of initialAtt) m[a.student_id] = a.status as Mark
+    }
+    return m
+  })
+  const [faculty, setFaculty] = useState<FacultyStatus[]>(() =>
+    initialExamId != null ? (getCachedJson<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${initialExamId}`) ?? []) : []
+  )
+  const [duties, setDuties] = useState<Duty[]>(() =>
+    initialExamId != null ? (getCachedJson<Duty[]>(`/mst/duties/${initialExamId}`) ?? []) : []
+  )
   const [offline, setOffline] = useState(false)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -157,7 +174,7 @@ export default function SeatingTrackerPage() {
 
   // Seating Generator Dialog state
   const [showGenerateModal, setShowGenerateModal] = useState(false)
-  const [selectedRoomIds, setSelectedRoomIds] = useState<number[]>([])
+  const [selectedRoomIds, setSelectedRoomIds] = useState<number[]>(() => initialRooms.map((x) => x.id))
 
   // Setup modal state
   const [showSetupModal, setShowSetupModal] = useState(false)
@@ -168,13 +185,31 @@ export default function SeatingTrackerPage() {
 
   // Load all exam details
   async function loadAll(id: number) {
-    setLoading(true)
+    const cachedSeat = getCachedJson<RoomSeating[]>(`/mst/seating/${id}`)
+    const cachedAtt = getCachedJson<{ student_id: number; status: string }[]>(`/mst/attendance/${id}`)
+    const cachedFac = getCachedJson<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${id}`)
+    const cachedDuty = getCachedJson<Duty[]>(`/mst/duties/${id}`)
+
+    if (cachedSeat) {
+      setSeating(cachedSeat)
+      if (cachedAtt) {
+        const m: Record<number, Mark> = {}
+        for (const a of cachedAtt) m[a.student_id] = a.status as Mark
+        setMarks(m)
+      }
+      if (cachedFac) setFaculty(cachedFac)
+      if (cachedDuty) setDuties(cachedDuty)
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
+
     try {
       const [seatData, attData, facData, dutyData] = await Promise.all([
-        api<RoomSeating[]>(`/mst/seating/${id}`),
-        api<{ student_id: number; status: string }[]>(`/mst/attendance/${id}`),
-        api<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${id}`).catch(() => []),
-        api<Duty[]>(`/mst/duties/${id}`).catch(() => []),
+        api<RoomSeating[]>(`/mst/seating/${id}`, { bypassCache: true }),
+        api<{ student_id: number; status: string }[]>(`/mst/attendance/${id}`, { bypassCache: true }),
+        api<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${id}`, { bypassCache: true }).catch(() => []),
+        api<Duty[]>(`/mst/duties/${id}`, { bypassCache: true }).catch(() => []),
       ])
       setSeating(seatData)
       const m: Record<number, Mark> = {}
@@ -185,7 +220,7 @@ export default function SeatingTrackerPage() {
       setFaculty(facData)
       setDuties(dutyData)
     } catch {
-      setOffline(true)
+      if (!cachedSeat) setOffline(true)
     } finally {
       setLoading(false)
     }
@@ -194,18 +229,37 @@ export default function SeatingTrackerPage() {
   // Initial load
   useEffect(() => {
     if (authLoading || !session) return
-    Promise.all([api<Exam[]>("/mst/exams"), api<Room[]>("/rooms"), api<ClassInfo[]>("/classes")])
+    const ce = getCachedJson<Exam[]>("/mst/exams")
+    const cr = getCachedJson<Room[]>("/rooms")
+    const cc = getCachedJson<ClassInfo[]>("/classes")
+    if (ce) {
+      setExams(ce)
+      if (ce.length > 0) setExamId((prev) => prev ?? ce[0].id)
+    }
+    if (cr) {
+      setRooms(cr)
+      setSelectedRoomIds((prev) => (prev.length > 0 ? prev : cr.map((x) => x.id)))
+    }
+    if (cc) setClasses(cc)
+
+    Promise.all([
+      api<Exam[]>("/mst/exams", { bypassCache: true }),
+      api<Room[]>("/rooms", { bypassCache: true }),
+      api<ClassInfo[]>("/classes", { bypassCache: true }),
+    ])
       .then(([e, r, c]) => {
         setExams(e)
         setRooms(r)
         setClasses(c)
         if (e.length > 0) {
-          setExamId(e[0].id)
+          setExamId((prev) => prev ?? e[0].id)
         }
-        // Pre-select all rooms by default for generator
-        setSelectedRoomIds(r.map((x: Room) => x.id))
+        // Pre-select all rooms by default for generator if unset
+        setSelectedRoomIds((prev) => (prev.length > 0 ? prev : r.map((x: Room) => x.id)))
       })
-      .catch(() => setOffline(true))
+      .catch(() => {
+        if (!ce) setOffline(true)
+      })
   }, [authLoading, session])
 
   // Exam changed

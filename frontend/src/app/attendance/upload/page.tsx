@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { UploadCloud, CheckCircle, AlertTriangle, Trash2, Database, RefreshCw, Tag } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
-import { apiFetch, getApiErrorMessage } from "@/lib/api"
+import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 
 interface ClassItem {
@@ -35,7 +35,7 @@ const SUGGESTED_LABELS = [
 ]
 
 export default function AttendanceUpload() {
-  const [classes, setClasses] = useState<ClassItem[]>([])
+  const [classes, setClasses] = useState<ClassItem[]>(() => getCachedJson<ClassItem[]>('/classes') ?? [])
   const [selectedClassId, setSelectedClassId] = useState<string>("")
   const [batchLabel, setBatchLabel] = useState<string>("")
   const [isDragging, setIsDragging] = useState(false)
@@ -51,17 +51,23 @@ export default function AttendanceUpload() {
   } | null>(null)
 
   // Batch management
-  const [batches, setBatches] = useState<BatchItem[]>([])
+  const [batches, setBatches] = useState<BatchItem[]>(() => getCachedJson<BatchItem[]>('/import-batches') ?? [])
   const [batchesLoading, setBatchesLoading] = useState(false)
   const [deletingBatch, setDeletingBatch] = useState<string | null>(null)
 
   const { toast } = useToast()
   const { session, loading: authLoading } = useAuth()
 
-  const loadBatches = useCallback(async () => {
-    setBatchesLoading(true)
+  const loadBatches = useCallback(async (forceRefresh = false) => {
+    const cached = !forceRefresh ? getCachedJson<BatchItem[]>('/import-batches') : null
+    if (cached) {
+      setBatches(cached)
+      setBatchesLoading(false)
+    } else {
+      setBatchesLoading(true)
+    }
     try {
-      const res = await apiFetch('/import-batches')
+      const res = await apiFetch('/import-batches', { bypassCache: true })
       if (res.ok) {
         const data = await res.json()
         setBatches(data)
@@ -72,7 +78,9 @@ export default function AttendanceUpload() {
 
   useEffect(() => {
     if (authLoading || !session) return
-    apiFetch('/classes')
+    const cachedClasses = getCachedJson<ClassItem[]>('/classes')
+    if (cachedClasses) setClasses(cachedClasses)
+    apiFetch('/classes', { bypassCache: true })
       .then(res => res.ok ? res.json() : [])
       .then((data: ClassItem[]) => setClasses(data))
       .catch(() => {})
@@ -401,7 +409,7 @@ export default function AttendanceUpload() {
                   </CardTitle>
                   <CardDescription className="text-xs mt-0.5">All uploaded datasets</CardDescription>
                 </div>
-                <Button variant="ghost" size="sm" onClick={loadBatches} disabled={batchesLoading} className="h-8 w-8 p-0">
+                <Button variant="ghost" size="sm" onClick={() => loadBatches(true)} disabled={batchesLoading} className="h-8 w-8 p-0">
                   <RefreshCw className={`h-3.5 w-3.5 ${batchesLoading ? 'animate-spin' : ''}`} />
                 </Button>
               </div>

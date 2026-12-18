@@ -14,7 +14,7 @@ import {
   Settings, Database, Server, RefreshCw, CheckCircle, XCircle,
   Users, ShieldOff, Pencil, Plus,
 } from 'lucide-react'
-import { apiFetch, apiFetchJson } from '@/lib/api'
+import { apiFetch, apiFetchJson, getCachedJson } from '@/lib/api'
 import { useAuth } from '@/lib/auth/context'
 
 type AIProvider = { name: string; configured: boolean; hint?: string }
@@ -37,17 +37,19 @@ type ClassRow = { id: number; name: string; branch: string; year: number; sectio
 function FacultyTab() {
   const { toast } = useToast()
   const { session, loading: authLoading } = useAuth()
-  const [faculty, setFaculty] = useState<FacultyRow[]>([])
+  const [faculty, setFaculty] = useState<FacultyRow[]>(() => getCachedJson<FacultyRow[]>('/faculty') ?? [])
   const [editing, setEditing] = useState<FacultyRow | null>(null)
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState<Partial<FacultyRow>>({})
   const [busy, setBusy] = useState(false)
 
   const load = () =>
-    apiFetchJson<FacultyRow[]>('/faculty').then(setFaculty).catch(() => {})
+    apiFetchJson<FacultyRow[]>('/faculty', { bypassCache: true }).then(setFaculty).catch(() => {})
 
   useEffect(() => {
     if (authLoading || !session) return
+    const cached = getCachedJson<FacultyRow[]>('/faculty')
+    if (cached) setFaculty(cached)
     load()
   }, [authLoading, session])
 
@@ -252,16 +254,18 @@ function FacultyTab() {
 function ClassesTab() {
   const { toast } = useToast()
   const { session, loading: authLoading } = useAuth()
-  const [classes, setClasses] = useState<ClassRow[]>([])
+  const [classes, setClasses] = useState<ClassRow[]>(() => getCachedJson<ClassRow[]>('/classes') ?? [])
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState({ name: '', branch: '', year: '2', section: '' })
   const [busy, setBusy] = useState(false)
 
   const load = () =>
-    apiFetchJson<ClassRow[]>('/classes').then(setClasses).catch(() => {})
+    apiFetchJson<ClassRow[]>('/classes', { bypassCache: true }).then(setClasses).catch(() => {})
 
   useEffect(() => {
     if (authLoading || !session) return
+    const cached = getCachedJson<ClassRow[]>('/classes')
+    if (cached) setClasses(cached)
     load()
   }, [authLoading, session])
 
@@ -362,20 +366,36 @@ function ClassesTab() {
 // System status tab
 function SystemTab() {
   const { session, loading: authLoading } = useAuth()
-  const [health, setHealth] = useState<HealthData | null>(null)
-  const [info, setInfo] = useState<SystemInfo | null>(null)
+  const [health, setHealth] = useState<HealthData | null>(() => getCachedJson<HealthData>('/ai/health'))
+  const [info, setInfo] = useState<SystemInfo | null>(() => {
+    const c = getCachedJson<unknown[]>('/classes')
+    const f = getCachedJson<unknown[]>('/faculty')
+    const r = getCachedJson<unknown[]>('/rooms')
+    const e = getCachedJson<unknown[]>('/mst/exams')
+    if (c && f && r && e) {
+      return { classes: c.length, faculty: f.length, rooms: r.length, exams: e.length }
+    }
+    return null
+  })
   const [refreshing, setRefreshing] = useState(false)
 
-  const loadAll = async () => {
+  const loadAll = async (forceRefresh = false) => {
     if (authLoading || !session) return
-    setRefreshing(true)
+    const hasCached = Boolean(
+      !forceRefresh &&
+      getCachedJson('/classes') &&
+      getCachedJson('/faculty') &&
+      getCachedJson('/rooms') &&
+      getCachedJson('/mst/exams')
+    )
+    if (!hasCached) setRefreshing(true)
     try {
       const [healthRes, classesRes, facultyRes, roomsRes, examsRes] = await Promise.all([
-        apiFetch('/ai/health').then(r => r.ok ? r.json() : null),
-        apiFetch('/classes').then(r => r.ok ? r.json() : []),
-        apiFetch('/faculty').then(r => r.ok ? r.json() : []),
-        apiFetch('/rooms').then(r => r.ok ? r.json() : []),
-        apiFetch('/mst/exams').then(r => r.ok ? r.json() : []),
+        apiFetch('/ai/health', { bypassCache: true }).then(r => r.ok ? r.json() : null),
+        apiFetch('/classes', { bypassCache: true }).then(r => r.ok ? r.json() : []),
+        apiFetch('/faculty', { bypassCache: true }).then(r => r.ok ? r.json() : []),
+        apiFetch('/rooms', { bypassCache: true }).then(r => r.ok ? r.json() : []),
+        apiFetch('/mst/exams', { bypassCache: true }).then(r => r.ok ? r.json() : []),
       ])
       setHealth(healthRes)
       setInfo({ classes: classesRes.length, faculty: facultyRes.length, rooms: roomsRes.length, exams: examsRes.length })
@@ -418,7 +438,7 @@ function SystemTab() {
                 <XCircle className="h-4 w-4" /> Cannot reach backend API — verify server status
               </div>
             )}
-            <Button variant="outline" size="sm" onClick={loadAll} disabled={refreshing}>
+            <Button variant="outline" size="sm" onClick={() => loadAll(true)} disabled={refreshing}>
               <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${refreshing ? 'animate-spin' : ''}`} />
               Refresh
             </Button>

@@ -19,7 +19,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useToast } from "@/components/ui/use-toast"
-import { apiFetch, getApiErrorMessage } from "@/lib/api"
+import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 
 type Exam = { id: number; label: string; exam_date?: string | null }
@@ -39,10 +39,14 @@ type EligibilityRecord = {
 
 export default function EligibilityPage() {
   const { session, loading: authLoading } = useAuth()
-  const [exams, setExams] = useState<Exam[]>([])
-  const [examId, setExamId] = useState<number | null>(null)
-  const [records, setRecords] = useState<EligibilityRecord[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  const initialExams = getCachedJson<Exam[]>('/mst/exams') ?? []
+  const initialExamId = initialExams.length > 0 ? initialExams[initialExams.length - 1].id : null
+  const initialRecords = initialExamId !== null ? getCachedJson<EligibilityRecord[]>(`/eligibility/${initialExamId}`) : null
+
+  const [exams, setExams] = useState<Exam[]>(initialExams)
+  const [examId, setExamId] = useState<number | null>(initialExamId)
+  const [records, setRecords] = useState<EligibilityRecord[]>(initialRecords ?? [])
+  const [isLoading, setIsLoading] = useState(() => !initialRecords)
   const [overrideModalOpen, setOverrideModalOpen] = useState(false)
   const [selectedRecord, setSelectedRecord] = useState<EligibilityRecord | null>(null)
   const [overrideReason, setOverrideReason] = useState("")
@@ -53,12 +57,17 @@ export default function EligibilityPage() {
     if (authLoading || !session) {
       return
     }
-    apiFetch('/mst/exams')
+    const cached = getCachedJson<Exam[]>('/mst/exams')
+    if (cached && cached.length > 0) {
+      setExams(cached)
+      setExamId((prev) => prev ?? cached[cached.length - 1].id)
+    }
+    apiFetch('/mst/exams', { bypassCache: true })
       .then(r => r.ok ? r.json() : [])
       .then((data: Exam[]) => {
         setExams(data)
         if (data.length > 0) {
-          setExamId(data[data.length - 1].id) // pick the latest
+          setExamId((prev) => prev ?? data[data.length - 1].id) // pick the latest if unset
         } else {
           setIsLoading(false)
         }
@@ -68,7 +77,7 @@ export default function EligibilityPage() {
       })
   }, [authLoading, session])
 
-  const fetchRecords = useCallback(async () => {
+  const fetchRecords = useCallback(async (forceRefresh = false) => {
     if (authLoading || !session || examId === null) {
       if (!authLoading) {
         setRecords([])
@@ -76,9 +85,16 @@ export default function EligibilityPage() {
       }
       return
     }
-    setIsLoading(true)
+    const endpoint = `/eligibility/${examId}`
+    const cached = !forceRefresh ? getCachedJson<EligibilityRecord[]>(endpoint) : null
+    if (cached) {
+      setRecords(cached)
+      setIsLoading(false)
+    } else {
+      setIsLoading(true)
+    }
     try {
-      const res = await apiFetch(`/eligibility/${examId}`)
+      const res = await apiFetch(endpoint, { bypassCache: true })
       if (res.ok) {
         const data = await res.json()
         setRecords(data)
@@ -124,7 +140,7 @@ export default function EligibilityPage() {
       if (res.ok) {
         toast({ title: explicitOverride ? "Override saved successfully" : "Override removed successfully" })
         setOverrideModalOpen(false)
-        fetchRecords()
+        fetchRecords(true)
       } else {
         const msg = await getApiErrorMessage(res, "Failed to update override")
         throw new Error(msg)
@@ -175,7 +191,7 @@ export default function EligibilityPage() {
               </SelectContent>
             </Select>
           )}
-          <Button variant="outline" onClick={fetchRecords}>Refresh</Button>
+          <Button variant="outline" onClick={() => fetchRecords(true)}>Refresh</Button>
         </div>
       </div>
 
