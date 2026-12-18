@@ -146,8 +146,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // 2. Initial session resolution (synchronously hydrate valid demo session first)
   useEffect(() => {
+    let isMounted = true
+    let lastMeToken: string | null = null
     const apiBase = getApiBaseUrl()
     const demo = readValidDemoSession()
+
+    const syncMeProfile = async (accessToken: string) => {
+      if (lastMeToken === accessToken) return
+      lastMeToken = accessToken
+      try {
+        const meRes = await fetch(`${apiBase}/auth/me`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        })
+        if (meRes.ok && isMounted) {
+          const me = await meRes.json()
+          if (me?.role) setRole(me.role)
+          if (me && 'faculty_id' in me) setFacultyId(me.faculty_id ?? null)
+        }
+      } catch {
+        // Fallback to authoritative app_metadata claims if backend is unreachable during boot
+      }
+    }
 
     if (demo) {
       setCachedAccessToken(demo.access_token, demo.expires_at)
@@ -160,6 +179,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } else {
       // Check Supabase native session only when no active demo session exists
       supabase.auth.getSession().then(async ({ data: { session: sbSession } }) => {
+        if (!isMounted) return
         if (sbSession?.user) {
           setCachedAccessToken(
             sbSession.access_token,
@@ -167,23 +187,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           )
           setSession(sbSession)
           setUser(sbSession.user)
-          let resolvedRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
-          let resolvedFacId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
-          try {
-            const meRes = await fetch(`${apiBase}/auth/me`, {
-              headers: { Authorization: `Bearer ${sbSession.access_token}` },
-            })
-            if (meRes.ok) {
-              const me = await meRes.json()
-              if (me?.role) resolvedRole = me.role
-              resolvedFacId = me?.faculty_id ?? resolvedFacId
-            }
-          } catch {
-            // Fallback to authoritative app_metadata claims if backend is unreachable during boot
-          }
+          const appRole = sbSession.user.app_metadata?.role as string | undefined
+          const resolvedRole = appRole || 'VIEWER'
+          const resolvedFacId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
           setRole(resolvedRole)
           setFacultyId(resolvedFacId)
-          setLoading(false)
+          if (appRole) {
+            setLoading(false)
+            void syncMeProfile(sbSession.access_token)
+          } else {
+            await syncMeProfile(sbSession.access_token)
+            if (isMounted) setLoading(false)
+          }
           return
         }
 
@@ -194,12 +209,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setFacultyId(null)
         setLoading(false)
       }).catch(() => {
-        setLoading(false)
+        if (isMounted) setLoading(false)
       })
     }
 
     // Listen for Supabase auth state changes
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, sbSession) => {
+      if (event === 'INITIAL_SESSION') return
       if (sbSession?.user) {
         if (event === 'SIGNED_IN') {
           localStorage.removeItem('eduduty_auth_session')
@@ -215,18 +231,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setRole(userRole)
         const facId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
         setFacultyId(facId)
-        fetch(`${apiBase}/auth/me`, {
-          headers: { Authorization: `Bearer ${sbSession.access_token}` },
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((me) => {
-            if (me?.role) setRole(me.role)
-            if (me && 'faculty_id' in me) setFacultyId(me.faculty_id ?? null)
-          })
-          .catch(() => {})
+        void syncMeProfile(sbSession.access_token)
       } else {
         // If not an active demo session, clear state
         if (!readValidDemoSession()) {
+          lastMeToken = null
           setCachedAccessToken(null, 0)
           invalidateApiCache()
           setSession(null)
@@ -239,6 +248,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     })
 
     return () => {
+      isMounted = false
       subscription.unsubscribe()
     }
   }, [])
