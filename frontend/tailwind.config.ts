@@ -32,7 +32,7 @@ const config: Config = {
         },
         destructive: {
           DEFAULT: alphaVar("--destructive"),
-          foreground: alphaVar("--primary-foreground"),
+          foreground: alphaVar("--destructive-foreground"),
         },
         muted: {
           DEFAULT: alphaVar("--muted"),
@@ -50,8 +50,25 @@ const config: Config = {
           DEFAULT: alphaVar("--card"),
           foreground: alphaVar("--card-foreground"),
         },
+        sidebar: {
+          DEFAULT: alphaVar("--sidebar"),
+          foreground: alphaVar("--sidebar-foreground"),
+          primary: alphaVar("--sidebar-primary"),
+          "primary-foreground": alphaVar("--sidebar-primary-foreground"),
+          accent: alphaVar("--sidebar-accent"),
+          "accent-foreground": alphaVar("--sidebar-accent-foreground"),
+          border: alphaVar("--sidebar-border"),
+          ring: alphaVar("--sidebar-ring"),
+        },
+      },
+      borderRadius: {
+        lg: "var(--radius)",
+        md: "calc(var(--radius) - 2px)",
+        sm: "calc(var(--radius) - 4px)",
       },
       fontFamily: {
+        sans: ["var(--font-sans)", "system-ui", "sans-serif"],
+        heading: ["var(--font-sans)", "system-ui", "sans-serif"],
         mono: ["var(--font-mono)", "ui-monospace", "SFMono-Regular", "monospace"],
       },
     },

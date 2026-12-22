@@ -282,7 +282,7 @@ export function AIChat({ selectedPrompt, onPromptConsumed }: {
                         remarkPlugins={[remarkGfm]}
                         components={{
                           table: ({ children }) => (
-                            <div className="overflow-x-auto my-3 rounded-lg border border-border/80 shadow-xs bg-card/60">
+                            <div className="overflow-x-auto my-3 rounded-lg border border-border/80 shadow-sm bg-card/60">
                               <table className="w-full text-left text-xs border-collapse">
                                 {children}
                               </table>

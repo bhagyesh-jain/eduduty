@@ -85,10 +85,10 @@ function StudentRow({
       title={`${student.name} (${student.roll_number}) — Click to toggle attendance`}
       className={`group flex items-center justify-between px-3 py-2 rounded-lg border transition-all cursor-pointer select-none outline-none focus-visible:ring-2 focus-visible:ring-primary ${
         mark === "Present"
-          ? "bg-emerald-500/10 border-emerald-500/40 hover:border-emerald-500 text-emerald-950 dark:text-emerald-100 shadow-2xs"
+          ? "bg-emerald-500/10 border-emerald-500/40 hover:border-emerald-500 text-emerald-950 dark:text-emerald-100 shadow-sm"
           : mark === "Absent"
-          ? "bg-rose-500/10 border-rose-500/40 hover:border-rose-500 text-rose-950 dark:text-rose-100 shadow-2xs"
-          : "bg-background/90 hover:bg-muted/50 border-border/70 text-foreground shadow-2xs"
+          ? "bg-rose-500/10 border-rose-500/40 hover:border-rose-500 text-rose-950 dark:text-rose-100 shadow-sm"
+          : "bg-background/90 hover:bg-muted/50 border-border/70 text-foreground shadow-sm"
       } ${isHighlighted ? "ring-2 ring-primary ring-offset-1" : ""}`}
     >
       <div className="flex items-center gap-2.5 min-w-0">
@@ -883,7 +883,7 @@ export default function SeatingTrackerPage() {
                   <CardHeader className="py-3.5 px-5 bg-muted/20 border-b border-border/60">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
-                        <div className="h-9 w-9 rounded-lg bg-primary/15 text-primary flex items-center justify-center font-mono font-bold text-sm shadow-xs border border-primary/20">
+                        <div className="h-9 w-9 rounded-lg bg-primary/15 text-primary flex items-center justify-center font-mono font-bold text-sm shadow-sm border border-primary/20">
                           {room.room_number}
                         </div>
                         <div>
@@ -1017,7 +1017,7 @@ export default function SeatingTrackerPage() {
                       <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-4 space-y-3">
                         <div className="flex items-center justify-between pb-2.5 border-b border-indigo-500/20">
                           <div className="flex items-center gap-2">
-                            <span className="px-2 py-0.5 rounded-md font-mono font-bold text-xs bg-indigo-600 text-white shadow-xs">
+                            <span className="px-2 py-0.5 rounded-md font-mono font-bold text-xs bg-indigo-600 text-white shadow-sm">
                               Batch 1 (B1)
                             </span>
                             <span className="text-xs font-semibold text-foreground">
@@ -1058,7 +1058,7 @@ export default function SeatingTrackerPage() {
                       <div className="rounded-xl border border-teal-500/25 bg-teal-500/5 p-4 space-y-3">
                         <div className="flex items-center justify-between pb-2.5 border-b border-teal-500/20">
                           <div className="flex items-center gap-2">
-                            <span className="px-2 py-0.5 rounded-md font-mono font-bold text-xs bg-teal-600 text-white shadow-xs">
+                            <span className="px-2 py-0.5 rounded-md font-mono font-bold text-xs bg-teal-600 text-white shadow-sm">
                               Batch 2 (B2)
                             </span>
                             <span className="text-xs font-semibold text-foreground">
@@ -1129,7 +1129,7 @@ export default function SeatingTrackerPage() {
                       onClick={() => setFacultyFilter(val)}
                       className={`px-2 py-0.5 rounded text-xs transition-colors ${
                         facultyFilter === val
-                          ? "bg-primary text-primary-foreground font-medium shadow-xs"
+                          ? "bg-primary text-primary-foreground font-medium shadow-sm"
                           : "bg-muted text-muted-foreground hover:bg-muted/80"
                       }`}
                     >
@@ -1143,7 +1143,7 @@ export default function SeatingTrackerPage() {
                   {filteredFaculty.map((f) => (
                     <div
                       key={f.faculty_id}
-                      className="p-2.5 rounded-lg border border-border/70 bg-card/70 hover:bg-card transition-colors shadow-2xs"
+                      className="p-2.5 rounded-lg border border-border/70 bg-card/70 hover:bg-card transition-colors shadow-sm"
                     >
                       <div className="flex items-center justify-between gap-1.5 mb-1">
                         <span className="text-xs font-semibold truncate text-foreground">{f.faculty_name}</span>

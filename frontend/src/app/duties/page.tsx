@@ -467,7 +467,7 @@ export default function DutiesPage() {
                           !canSchedule
                             ? "opacity-60 bg-muted/20 border-dashed cursor-not-allowed"
                             : isSelected
-                            ? "border-primary bg-primary/10 ring-1 ring-primary/20 shadow-xs"
+                            ? "border-primary bg-primary/10 ring-1 ring-primary/20 shadow-sm"
                             : "border-border hover:border-foreground/30 bg-card"
                         }`}
                       >
@@ -590,7 +590,7 @@ export default function DutiesPage() {
                         <span className="text-xs text-muted-foreground font-mono">({group.time_slot})</span>
                       </div>
 
-                      <div className="rounded-xl border overflow-hidden shadow-xs">
+                      <div className="rounded-xl border overflow-hidden shadow-sm">
                         <Table>
                           <TableHeader className="bg-muted/30">
                             <TableRow>
@@ -666,7 +666,7 @@ export default function DutiesPage() {
                       {editableUnfilled.map((u, uIdx) => (
                         <div
                           key={`${u.mst_exam_id}-${u.room_id}`}
-                          className="rounded-xl border border-amber-500/20 bg-background/80 p-3.5 space-y-2 shadow-xs"
+                          className="rounded-xl border border-amber-500/20 bg-background/80 p-3.5 space-y-2 shadow-sm"
                         >
                           <div className="flex items-center justify-between">
                             <span className="font-mono font-bold text-xs">Room {u.room_number}</span>
