@@ -137,10 +137,10 @@ def get_jwks_url() -> Optional[str]:
 
 
 def _get_jwk_client(jwks_url: str) -> jwt.PyJWKClient:
-    """Return a cached PyJWKClient (5-minute cache TTL; refreshes on unknown kid)."""
+    """Return a cached PyJWKClient (1-hour cache TTL; refreshes automatically on unknown kid)."""
     client = _JWK_CLIENTS.get(jwks_url)
     if client is None:
-        client = jwt.PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=300, timeout=5)
+        client = jwt.PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=3600, timeout=5)
         _JWK_CLIENTS[jwks_url] = client
     return client
 

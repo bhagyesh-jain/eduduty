@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Union, List, Optional
 import io
+import math
 import re
 import json
 import zipfile
@@ -20,7 +21,7 @@ import datetime as _dt
 
 from database import engine, get_db, get_ai_db, is_production_env
 import models, schemas, crud
-import ai_service, pdf_service, auth
+import auth
 
 from core.security import (
     SUPER_ADMIN, ADMIN, EXAM_COORDINATOR, FACULTY, INVIGILATOR, VIEWER,
@@ -208,6 +209,9 @@ app.add_middleware(
 @app.on_event("startup")
 def on_startup():
     auth.validate_auth_startup()
+    # Skip extra connection warm-up on serverless functions (NullPool opens per-request)
+    if os.getenv("VERCEL"):
+        return
     # Pre-warm the SQLite connection so the first real request is fast
     try:
         with engine.connect() as _warm:
@@ -356,12 +360,8 @@ def demo_login(req: DemoLoginRequest, db: Session = Depends(get_db)):
 
 def _to_int(v) -> int:
     try:
-        if v is None:
+        if v is None or (isinstance(v, float) and math.isnan(v)):
             return 0
-        if isinstance(v, float):
-            import pandas as pd
-            if pd.isna(v):
-                return 0
         s = str(v).strip()
         if not s or s.lower() == "nan":
             return 0
@@ -1136,9 +1136,13 @@ def dashboard_stats(
             bucket["ineligible"] += 1
 
     n_versions = db.query(models.TimetableVersion).count()
-    tt_entries = crud.active_timetable_query(db).all()
-    tt_classes = sorted({classes[e.class_id].name
-                         for e in tt_entries if e.class_id in classes})
+    tt_class_rows = (
+        crud.active_timetable_query(db)
+        .with_entities(models.FacultyTimetable.class_id)
+        .all()
+    )
+    tt_classes = sorted({classes[cid].name
+                         for (cid,) in tt_class_rows if cid in classes})
 
     logs = db.query(models.AuditLog)\
         .order_by(models.AuditLog.changed_at.desc()).limit(8).all()
@@ -1198,9 +1202,15 @@ def dashboard_stats(
                 "at": at,
             })
 
-    duties_q = db.query(models.InvigilationDuty).filter_by(mst_exam_id=exam.id).all() if exam else []
-    n_duties_assigned = sum(1 for d in duties_q if d.status == "Assigned")
-    n_duties_unfilled = sum(1 for d in duties_q if d.status == "Unfilled")
+    duties_q = (
+        db.query(models.InvigilationDuty.status)
+        .filter_by(mst_exam_id=exam.id)
+        .all()
+        if exam
+        else []
+    )
+    n_duties_assigned = sum(1 for (d_status,) in duties_q if d_status == "Assigned")
+    n_duties_unfilled = sum(1 for (d_status,) in duties_q if d_status == "Unfilled")
 
     return {
         "exam_label": exam_label,
@@ -1213,7 +1223,7 @@ def dashboard_stats(
         "per_class": sorted(per_class.values(), key=lambda b: b["class"]),
         "timetable": {
             "versions": n_versions,
-            "periods": len(tt_entries),
+            "periods": len(tt_class_rows),
             "classes": tt_classes,
         },
         "active_duty": {
@@ -1268,6 +1278,7 @@ async def ai_query(
     Route a natural language message to read / write-proposal / pdf path.
     Returns { type, content }
     """
+    import ai_service
     try:
         result = await ai_service.handle_ai_message(req.message, db, read_db=read_db)
         return result
@@ -1283,6 +1294,7 @@ def ai_confirm_write(
     """
     Execute an AI-proposed write ONLY after the user has explicitly confirmed in the UI.
     """
+    import ai_service
     try:
         result = ai_service.execute_write_op(req.op_json, db, confirming_user_id=user.id)
         return {"success": True, "changed": result}
@@ -1304,6 +1316,7 @@ def get_student_pdf(
     student = db.query(models.Student).filter_by(roll_number=roll_number).first()
     if student:
         verify_faculty_student_access(db, user, student.id)
+    import pdf_service
     try:
         pdf_bytes = pdf_service.build_student_pdf(roll_number, db)
         return Response(
@@ -1324,6 +1337,7 @@ def get_seating_pdf(
     db: Session = Depends(get_db)
 ):
     """Generate and stream a seating chart + signature sheet PDF."""
+    import pdf_service
     try:
         pdf_bytes = pdf_service.build_seating_pdf(mst_exam_id, room_id, db)
         exam  = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
@@ -1349,6 +1363,7 @@ def get_student_html(
     student = db.query(models.Student).filter_by(roll_number=roll_number).first()
     if student:
         verify_faculty_student_access(db, user, student.id)
+    import pdf_service
     try:
         html = pdf_service.build_student_record_html(roll_number, db)
         return Response(content=html, media_type="text/html")
@@ -1363,6 +1378,7 @@ def get_duties_pdf(
     db: Session = Depends(get_db),
 ):
     """Generate and stream the invigilation duties roster PDF for an exam."""
+    import pdf_service
     try:
         pdf_bytes = pdf_service.build_duties_pdf(mst_exam_id, db)
         exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
@@ -1597,9 +1613,10 @@ def list_mst_exams(
     db: Session = Depends(get_db)
 ):
     exams = db.query(models.MstExam).order_by(models.MstExam.id.asc()).all()
+    classes_map = {c.id: c for c in db.query(models.Class).all()}
     results = []
     for e in exams:
-        cls = db.query(models.Class).filter_by(id=e.class_id).first() if e.class_id else None
+        cls = classes_map.get(e.class_id) if e.class_id else None
         cls_name = cls.name if cls else "All Classes"
         year = cls.year if cls else None
         cls_label = f"{cls.name} (Yr {cls.year})" if (cls and "Yr" not in cls.name and cls.year) else (cls.name if cls else "All Classes")
@@ -2177,25 +2194,25 @@ def follow_up_stats(
     from sqlalchemy import func
     q = db.query(
         models.FollowUpStatus.final_status,
+        models.FollowUpStatus.calculated_status,
         func.count(models.FollowUpStatus.id),
     )
     if class_id:
         q = q.join(models.Student,
                    models.FollowUpStatus.student_id == models.Student.id)\
              .filter(models.Student.class_id == class_id)
-    by_final = dict(q.group_by(models.FollowUpStatus.final_status).all())
-
-    q2 = db.query(
+    grouped = q.group_by(
+        models.FollowUpStatus.final_status,
         models.FollowUpStatus.calculated_status,
-        func.count(models.FollowUpStatus.id),
-    )
-    if class_id:
-        q2 = q2.join(models.Student,
-                     models.FollowUpStatus.student_id == models.Student.id)\
-               .filter(models.Student.class_id == class_id)
-    by_calculated = dict(q2.group_by(models.FollowUpStatus.calculated_status).all())
+    ).all()
+    by_final: dict[str, int] = {}
+    by_calculated: dict[str, int] = {}
+    total = 0
+    for f_status, c_status, cnt in grouped:
+        by_final[f_status] = by_final.get(f_status, 0) + cnt
+        by_calculated[c_status] = by_calculated.get(c_status, 0) + cnt
+        total += cnt
 
-    total = sum(by_final.values())
     students_total = db.query(func.count(models.Student.id))\
         .filter(models.Student.active.is_(True))
     if class_id:
@@ -2323,6 +2340,7 @@ def export_follow_up_pdf(
     user: models.User = Depends(require_permission("reports.export")),
     db: Session = Depends(get_db)
 ):
+    import pdf_service
     rows = _compulsory_follow_up_rows(db, class_id)
     pdf_bytes = pdf_service.build_follow_up_pdf(rows)
     return Response(
@@ -2510,6 +2528,12 @@ def faculty_exam_grid(
     all_faculty = db.query(models.Faculty).order_by(models.Faculty.name).all()
     all_duties = db.query(models.InvigilationDuty).all()
     rooms_map = {r.id: r.room_number for r in db.query(models.Room).all()}
+    active_tt = crud.active_timetable_query(db).all()
+
+    tt_by_day: dict[str, list] = {}
+    for entry in active_tt:
+        if entry.day_of_week:
+            tt_by_day.setdefault(entry.day_of_week, []).append(entry)
 
     # duty lookup: {(exam_id, faculty_id): room_number}
     duty_lookup: dict[tuple, str] = {}
@@ -2530,8 +2554,17 @@ def faculty_exam_grid(
 
         # If exam has no date set yet, evaluate against Monday standard slot
         eval_day = day or "MON"
-        avail_list = crud.check_faculty_availability(db, eval_day, start, end)
-        avail_map = {r.faculty_id: (r.status, r.reason) for r in avail_list}
+        avail_map: dict[int, tuple[str, str]] = {}
+        for entry in tt_by_day.get(eval_day, []):
+            if (
+                entry.faculty_id not in avail_map
+                and entry.period_start < end
+                and entry.period_end > start
+            ):
+                avail_map[entry.faculty_id] = (
+                    "Blocked",
+                    f"Year {entry.year} class — {entry.subject_code or 'class'} ({entry.period_start}–{entry.period_end})",
+                )
 
         faculty_cells = []
         for f in all_faculty:
