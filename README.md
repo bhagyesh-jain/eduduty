@@ -61,8 +61,9 @@ graph TD
    python -m venv backend/.venv
    backend/.venv/Scripts/Activate.ps1
 
-   # Install dependencies
-   pip install -r backend/requirements.txt
+   # Install runtime + dev/test dependencies
+   pip install -r backend/requirements-dev.txt
+   # (Vercel runtime installs backend/requirements.txt only)
 
    # Create backend/.env from the example template
    Copy-Item backend/.env.example backend/.env

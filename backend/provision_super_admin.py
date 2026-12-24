@@ -3,29 +3,86 @@ EduDuty — Safe Initial Super Admin Provisioning CLI
 File: backend/provision_super_admin.py
 
 Operator-invoked script for bootstrapping the first SUPER_ADMIN user in a clean
-production database and (optionally) syncing Supabase Auth app_metadata.role.
+production/staging database and (optionally) syncing Supabase Auth app_metadata.role.
 
+Self-contained: connects directly using DATABASE_URL (does not import database.py
+or require AI_READER_DATABASE_URL), while keeping API startup strictly fail-closed.
 Never invoked automatically at application startup. Contains no hardcoded credentials.
 """
 
 import argparse
+from dataclasses import dataclass
 import os
 import re
 import sys
+
 import httpx
 from dotenv import load_dotenv
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 
 load_dotenv()
 
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-if CURRENT_DIR not in sys.path:
-    sys.path.insert(0, CURRENT_DIR)
-
-from database import SessionLocal  # noqa: E402
-import models  # noqa: E402
-from core import security  # noqa: E402
-
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+SUPER_ADMIN_ROLE = "SUPER_ADMIN"
+
+
+@dataclass
+class ProvisionedUser:
+    id: int
+    supabase_uid: str | None
+    name: str
+    role: str
+    email: str
+    faculty_id: int | None
+
+
+def _is_production_env() -> bool:
+    app_env = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
+    return app_env in ("production", "prod")
+
+
+def _normalize_postgres_url(url: str) -> str:
+    clean = (url or "").strip()
+    if clean.startswith("postgres://"):
+        clean = "postgresql://" + clean[len("postgres://"):]
+    if clean.startswith("postgresql://"):
+        try:
+            import psycopg2  # noqa: F401
+        except ImportError:
+            clean = "postgresql+psycopg://" + clean[len("postgresql://"):]
+    elif clean.startswith("postgresql+psycopg2://"):
+        try:
+            import psycopg2  # noqa: F401
+        except ImportError:
+            clean = "postgresql+psycopg://" + clean[len("postgresql+psycopg2://"):]
+
+    if "supa=" in clean and "?" in clean:
+        base, query = clean.split("?", 1)
+        params = [p for p in query.split("&") if p and not p.startswith("supa=")]
+        clean = f"{base}?{'&'.join(params)}" if params else base
+    return clean
+
+
+def _build_cli_engine():
+    db_url = (os.getenv("DATABASE_URL") or "").strip()
+    if not db_url:
+        raise RuntimeError(
+            "DATABASE_URL is required to run provision_super_admin.py. "
+            "(AI_READER_DATABASE_URL is not required by this CLI.)"
+        )
+    if _is_production_env() and not (
+        db_url.startswith("postgresql") or db_url.startswith("postgres://")
+    ):
+        raise RuntimeError(
+            "Production Super Admin provisioning requires a PostgreSQL DATABASE_URL."
+        )
+
+    kwargs: dict = {}
+    if db_url.startswith("postgres"):
+        db_url = _normalize_postgres_url(db_url)
+        kwargs["poolclass"] = NullPool
+    return create_engine(db_url, **kwargs)
 
 
 def _lookup_or_update_supabase_user(email: str, name: str, role: str) -> str:
@@ -85,7 +142,11 @@ def _lookup_or_update_supabase_user(email: str, name: str, role: str) -> str:
         return ""
 
 
-def provision_super_admin(email: str, name: str, supabase_uid: str | None = None) -> models.User:
+def provision_super_admin(
+    email: str,
+    name: str,
+    supabase_uid: str | None = None,
+) -> ProvisionedUser:
     """Idempotently provision or promote a SUPER_ADMIN record in public.users."""
     email_clean = (email or "").strip().lower()
     if not EMAIL_RE.match(email_clean):
@@ -95,34 +156,93 @@ def provision_super_admin(email: str, name: str, supabase_uid: str | None = None
 
     uid = (supabase_uid or "").strip() or None
     if not uid:
-        uid = _lookup_or_update_supabase_user(email_clean, name.strip(), security.SUPER_ADMIN)
+        uid = _lookup_or_update_supabase_user(email_clean, name.strip(), SUPER_ADMIN_ROLE)
 
-    db = SessionLocal()
+    eng = _build_cli_engine()
+    table = "public.users" if eng.dialect.name == "postgresql" else "users"
     try:
-        user = db.query(models.User).filter(models.User.supabase_uid == uid).first()
-        if not user:
-            user = db.query(models.User).filter(models.User.email == email_clean).first()
+        with eng.begin() as conn:
+            row = conn.execute(
+                text(
+                    f"SELECT id, supabase_uid, name, role, email, faculty_id "
+                    f"FROM {table} WHERE supabase_uid = :uid LIMIT 1"
+                ),
+                {"uid": uid},
+            ).mappings().first()
 
-        if user:
-            user.supabase_uid = uid
-            user.name = name.strip()
-            user.role = security.SUPER_ADMIN
-            user.email = email_clean
-        else:
-            user = models.User(
+            if not row:
+                row = conn.execute(
+                    text(
+                        f"SELECT id, supabase_uid, name, role, email, faculty_id "
+                        f"FROM {table} WHERE email = :email LIMIT 1"
+                    ),
+                    {"email": email_clean},
+                ).mappings().first()
+
+            if row:
+                conn.execute(
+                    text(
+                        f"UPDATE {table} "
+                        f"SET supabase_uid = :uid, name = :name, role = :role, email = :email "
+                        f"WHERE id = :id"
+                    ),
+                    {
+                        "uid": uid,
+                        "name": name.strip(),
+                        "role": SUPER_ADMIN_ROLE,
+                        "email": email_clean,
+                        "id": row["id"],
+                    },
+                )
+                return ProvisionedUser(
+                    id=row["id"],
+                    supabase_uid=uid,
+                    name=name.strip(),
+                    role=SUPER_ADMIN_ROLE,
+                    email=email_clean,
+                    faculty_id=row["faculty_id"],
+                )
+
+            if eng.dialect.name == "postgresql":
+                inserted = conn.execute(
+                    text(
+                        f"INSERT INTO {table} (supabase_uid, name, role, email, faculty_id) "
+                        f"VALUES (:uid, :name, :role, :email, NULL) "
+                        f"RETURNING id, supabase_uid, name, role, email, faculty_id"
+                    ),
+                    {
+                        "uid": uid,
+                        "name": name.strip(),
+                        "role": SUPER_ADMIN_ROLE,
+                        "email": email_clean,
+                    },
+                ).mappings().first()
+                user_id = inserted["id"]
+            else:
+                res = conn.execute(
+                    text(
+                        f"INSERT INTO {table} (supabase_uid, name, role, email, faculty_id) "
+                        f"VALUES (:uid, :name, :role, :email, NULL)"
+                    ),
+                    {
+                        "uid": uid,
+                        "name": name.strip(),
+                        "role": SUPER_ADMIN_ROLE,
+                        "email": email_clean,
+                    },
+                )
+                user_id = res.lastrowid
+
+            return ProvisionedUser(
+                id=user_id,
                 supabase_uid=uid,
                 name=name.strip(),
-                role=security.SUPER_ADMIN,
+                role=SUPER_ADMIN_ROLE,
                 email=email_clean,
                 faculty_id=None,
             )
-            db.add(user)
-
-        db.commit()
-        db.refresh(user)
-        return user
     finally:
-        db.close()
+        eng.dispose()
 
 
 def main() -> None:
@@ -142,7 +262,7 @@ def main() -> None:
             f"[OK] Provisioned SUPER_ADMIN id={user.id} email={user.email} supabase_uid={user.supabase_uid}"
         )
         print(
-            "Ensure Supabase Auth user app_metadata contains {\"role\": \"SUPER_ADMIN\"}."
+            'Ensure Supabase Auth user app_metadata contains {"role": "SUPER_ADMIN"}.'
         )
     except Exception as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

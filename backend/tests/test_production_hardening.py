@@ -237,3 +237,47 @@ def test_provision_super_admin_rejects_demo_domain():
             name="Blocked Demo",
             supabase_uid="00000000-0000-0000-0000-000000000001",
         )
+
+
+def test_provision_super_admin_works_without_ai_reader_url(monkeypatch, tmp_path):
+    """CLI provisions/promotes SUPER_ADMIN using DATABASE_URL alone (no AI_READER_DATABASE_URL)."""
+    from sqlalchemy import create_engine, text
+
+    db_file = tmp_path / "cli_test.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE users ("
+                "id INTEGER PRIMARY KEY, "
+                "supabase_uid VARCHAR(100) UNIQUE, "
+                "name VARCHAR(100) NOT NULL, "
+                "role VARCHAR(30) NOT NULL, "
+                "email VARCHAR(150) UNIQUE, "
+                "faculty_id INTEGER)"
+            )
+        )
+    eng.dispose()
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.delenv("AI_READER_DATABASE_URL", raising=False)
+    monkeypatch.delenv("AI_DATABASE_URL", raising=False)
+
+    user = provision_super_admin.provision_super_admin(
+        email="ops@institution.edu",
+        name="Ops Admin",
+        supabase_uid="11111111-2222-3333-4444-555555555555",
+    )
+    assert user.role == "SUPER_ADMIN"
+    assert user.email == "ops@institution.edu"
+
+    # Production mode still rejects SQLite DATABASE_URL
+    monkeypatch.setenv("APP_ENV", "production")
+    with pytest.raises(RuntimeError, match="PostgreSQL DATABASE_URL"):
+        provision_super_admin.provision_super_admin(
+            email="ops@institution.edu",
+            name="Ops Admin",
+            supabase_uid="11111111-2222-3333-4444-555555555555",
+        )

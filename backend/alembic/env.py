@@ -69,6 +69,22 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _validate_prod_rls_secret(url: str) -> None:
+    """Fail fast before running PostgreSQL migrations in production/staging without a valid HMAC secret."""
+    if not url.strip().startswith("postgres"):
+        return
+    app_env = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
+    if app_env not in ("production", "prod"):
+        return
+    sec = os.getenv("EDUDUTY_RLS_HMAC_SECRET", "").strip()
+    dev_sec = "eduduty_insecure_default_hmac_secret_for_dev_only_32b"
+    if not sec or sec == dev_sec or len(sec) < 32:
+        raise RuntimeError(
+            "MIGRATION ERROR: EDUDUTY_RLS_HMAC_SECRET (minimum 32 characters, not the retired dev key) "
+            "must be exported in your shell BEFORE running 'python -m alembic upgrade head' in production/staging."
+        )
+
+
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode.
 
@@ -76,6 +92,7 @@ def run_migrations_online() -> None:
     and associate a connection with the context.
     """
     url = get_url()
+    _validate_prod_rls_secret(url)
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = url
 
