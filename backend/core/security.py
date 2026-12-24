@@ -298,8 +298,8 @@ def validate_production_env() -> None:
     if not origins or "*" in origins or any("localhost" in o.lower() or "127.0.0.1" in o for o in origins):
         errors.append("CORS_ALLOWED_ORIGINS must be explicitly set to non-wildcard production origins")
 
-    if is_demo_auth_enabled():
-        errors.append("Demo authentication must be disabled in production")
+    if os.getenv("ENABLE_DEV_DEMO_AUTH", "").strip().lower() in ("true", "1", "yes"):
+        errors.append("Demo authentication is removed and ENABLE_DEV_DEMO_AUTH must be unset or false")
 
     if errors:
         raise RuntimeError(
@@ -378,103 +378,6 @@ def get_or_create_user_from_jwt(db: Session, payload: dict) -> models.User:
     return user
 
 
-# ── 3. Development-Only Demo Identity Provider ────────────────────────────────
 
-DEMO_ACCOUNTS = {
-    "coord@eduduty.ac.in": {
-        "sub": "00000000-0000-0000-0000-000000000002",
-        "name": "Coordinator Demo",
-        "role": EXAM_COORDINATOR,
-        "faculty_id": None,
-    },
-    "faculty@eduduty.ac.in": {
-        "sub": "00000000-0000-0000-0000-000000000003",
-        "name": "Prof. Test Faculty",
-        "role": FACULTY,
-        "faculty_id": 1,
-    },
-    "admin@eduduty.ac.in": {
-        "sub": "00000000-0000-0000-0000-000000000001",
-        "name": "Admin Demo",
-        "role": SUPER_ADMIN,
-        "faculty_id": None,
-    },
-    "viewer@eduduty.ac.in": {
-        "sub": "00000000-0000-0000-0000-000000000004",
-        "name": "Viewer Demo",
-        "role": VIEWER,
-        "faculty_id": None,
-    },
-}
-
-
-def is_demo_auth_enabled() -> bool:
-    """
-    Check if development-only demo authentication is permitted.
-    Strictly disabled by default.
-    Hard-disabled if APP_ENV or ENVIRONMENT is production.
-    """
-    app_env = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
-    if app_env in ("production", "prod"):
-        return False
-    val = os.getenv("ENABLE_DEV_DEMO_AUTH", "false").strip().lower()
-    return val in ("true", "1", "yes")
-
-
-def create_demo_jwt(email: str) -> dict:
-    """
-    Generate a signed JWT for a predefined demo identity.
-    Fails closed:
-    - Verifies demo auth is explicitly enabled.
-    - Strictly checks email against predefined DEMO_ACCOUNTS.
-    - Client CANNOT select role, permissions, or sub.
-    """
-    if not is_demo_auth_enabled():
-        raise PermissionError("Demo authentication is disabled in this environment.")
-
-    email_clean = (email or "").strip().lower()
-    if email_clean not in DEMO_ACCOUNTS:
-        raise ValueError("Invalid demo account. Only preconfigured demo identities are allowed.")
-
-    account = DEMO_ACCOUNTS[email_clean]
-    secret = get_supabase_jwt_secret()
-    if not secret:
-        raise ValueError("Authentication configuration missing: SUPABASE_JWT_SECRET is not configured.")
-
-    now = int(time.time())
-    aud = get_expected_audience() or "authenticated"
-    iss = get_expected_issuer() or "https://test.supabase.co/auth/v1"
-
-    payload = {
-        "sub": account["sub"],
-        "email": email_clean,
-        "aud": aud,
-        "iss": iss,
-        "iat": now,
-        "exp": now + 3600,
-        "role": "authenticated",
-        "user_metadata": {
-            "name": account["name"],
-            "role": account["role"],
-        },
-        "app_metadata": {
-            "role": account["role"],
-            "provider": "eduduty-dev-demo",
-        },
-    }
-
-    token = jwt.encode(payload, secret, algorithm="HS256")
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_in": 3600,
-        "user": {
-            "id": account["sub"],
-            "email": email_clean,
-            "name": account["name"],
-            "role": account["role"],
-            "faculty_id": account["faculty_id"],
-        },
-    }
 
 

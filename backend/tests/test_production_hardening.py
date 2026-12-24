@@ -8,7 +8,7 @@ Covers:
 3. Production env validation fails closed on missing DB/JWT/HMAC/CORS settings.
 4. Production database resolution fails closed if DATABASE_URL is missing or SQLite.
 5. /health, /auth/me, /ai/health, and /dashboard/stats clean-database behavior.
-6. seed_demo_data refuses execution in APP_ENV=production.
+6. Removed demo auth flag fails production validation closed; removed demo/reset routes stay absent.
 7. provision_super_admin rejects demo domains and creates/promotes SUPER_ADMIN safely.
 """
 
@@ -23,7 +23,6 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import database
 import models
-import seed_demo_data
 import provision_super_admin
 from core import security
 
@@ -179,11 +178,26 @@ def test_transaction_pooler_uses_null_pool_and_no_startup_options():
     assert database._pg_connect_args(pooler_url, is_ai_reader=True) == {}
 
 
-def test_seed_demo_data_refuses_production(monkeypatch):
-    """Demo data seeder must never run when APP_ENV is production."""
+def test_production_env_rejects_enable_dev_demo_auth(monkeypatch):
+    """Production validation fails closed if ENABLE_DEV_DEMO_AUTH=true is ever set."""
     monkeypatch.setenv("APP_ENV", "production")
-    with pytest.raises(RuntimeError, match="REFUSING TO SEED DEMO DATA"):
-        seed_demo_data.seed_demo_data("sqlite:///:memory:")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg2://postgres:pw@db.example.supabase.co:6543/postgres")
+    monkeypatch.setenv("AI_READER_DATABASE_URL", "postgresql+psycopg2://ai_reader:pw@db.example.supabase.co:6543/postgres")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("EDUDUTY_RLS_HMAC_SECRET", "prod_high_entropy_hmac_signing_key_with_over_32_bytes!")
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://eduduty.vercel.app")
+    monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "true")
+
+    with pytest.raises(RuntimeError, match="ENABLE_DEV_DEMO_AUTH"):
+        security.validate_production_env()
+
+
+def test_removed_demo_and_reset_routes_absent(client):
+    """Removed demo login, legacy login, and data reset endpoints must return 404 or 405."""
+    assert client.post("/auth/demo-login", json={"email": "coord@eduduty.ac.in"}).status_code in (404, 405)
+    assert client.post("/auth/login", json={"email": "coord@eduduty.ac.in"}).status_code in (404, 405)
+    assert client.post("/data/reset").status_code in (404, 405)
 
 
 def test_auth_me_health_and_ai_health_endpoints(client, monkeypatch):

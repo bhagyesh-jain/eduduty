@@ -115,7 +115,7 @@ function buildJsonResponse(data: unknown, status = 200): Response {
 }
 
 /**
- * Retrieve current valid access token from in-memory cache, stored demo session, or Supabase session.
+ * Retrieve current valid access token from in-memory cache or Supabase session.
  */
 export async function getAccessToken(): Promise<string | null> {
   // 1. Fast in-memory token cache
@@ -123,25 +123,7 @@ export async function getAccessToken(): Promise<string | null> {
     return cachedAccessToken
   }
 
-  // 2. Synchronous localStorage demo session check before hitting Supabase client
-  if (typeof window !== 'undefined') {
-    try {
-      const stored = localStorage.getItem('eduduty_auth_session')
-      if (stored) {
-        const parsed = JSON.parse(stored)
-        if (parsed?.access_token && parsed?.expires_at && parsed.expires_at > Date.now()) {
-          setCachedAccessToken(parsed.access_token, parsed.expires_at)
-          return parsed.access_token as string
-        } else {
-          localStorage.removeItem('eduduty_auth_session')
-        }
-      }
-    } catch {
-      // storage parsing error
-    }
-  }
-
-  // 3. Fallback to native Supabase session
+  // 2. Fallback to native Supabase session
   try {
     const { data: { session } } = await supabase.auth.getSession()
     if (session?.access_token) {

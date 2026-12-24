@@ -113,25 +113,10 @@ def get_current_user(
     db: Session = Depends(get_db),
 ) -> models.User:
     """
-    Authenticate request via Supabase/Bearer JWT.
-    If AUTH_DISABLED is true AND ENV is local, a dev coordinator is provided.
-    Otherwise, raises 401 if missing/invalid.
+    Authenticate request via Bearer JWT.
+    Always raises HTTP 401 when credentials are missing or invalid.
     """
-    curr_env = os.getenv("ENV", "local").strip().lower()
-    if _is_prod_runtime():
-        curr_env = "production"
-    auth_off = os.getenv("AUTH_DISABLED", "true" if curr_env == "local" else "false").strip().lower() in ("true", "1", "yes")
-
     if not credentials or not credentials.credentials:
-        if auth_off and curr_env == "local" and not _is_prod_runtime():
-            dev_user = db.query(models.User).filter_by(email="dev@eduduty.local").first()
-            if not dev_user:
-                dev_user = models.User(name="Dev Coordinator", role="coordinator", email="dev@eduduty.local")
-                db.add(dev_user)
-                db.commit()
-                db.refresh(dev_user)
-            return dev_user
-
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication token required",

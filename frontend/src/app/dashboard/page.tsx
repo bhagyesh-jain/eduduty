@@ -10,9 +10,8 @@ import {
   Users, CheckCircle2, Clock, CalendarDays, Upload, PenLine, Activity,
   ServerOff, Armchair, ArrowUpRight, AlertTriangle,
   ShieldCheck, ClipboardList, UserCheck, BadgeAlert,
-  Trash2, RefreshCw, Server, Shield, Calendar, BookOpen, Eye, Settings
+  RefreshCw, Server, Shield, Calendar, BookOpen, Eye, Settings
 } from "lucide-react"
-import { useToast } from "@/components/ui/use-toast"
 import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 import { cn } from "@/lib/utils"
@@ -160,7 +159,6 @@ export default function Dashboard() {
   const { user, session, loading: authLoading, role, facultyId } = useAuth()
   const [stats, setStats] = useState<Stats | null>(() => getCachedJson<Stats>("/dashboard/stats"))
   const [error, setError] = useState(false)
-  const [resetting, setResetting] = useState(false)
   const [exams, setExams] = useState<MstExam[]>(() => getCachedJson<MstExam[]>("/mst/exams") ?? [])
   const [followUpStats, setFollowUpStats] = useState<FollowUpStats | null>(() => getCachedJson<FollowUpStats>("/follow-up/stats"))
   const [myDuties, setMyDuties] = useState<DutyItem[]>([])
@@ -173,7 +171,6 @@ export default function Dashboard() {
   )
   const [loading, setLoading] = useState(() => !getCachedJson<Stats>("/dashboard/stats"))
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const { toast } = useToast()
 
   const loadStats = useCallback(async () => {
     if (authLoading || !session) {
@@ -355,28 +352,6 @@ export default function Dashboard() {
     }
   }, [authLoading, session, role, facultyId, loadStats])
 
-  const handleResetData = async () => {
-    if (!confirm("Reset database to clean fresh state? This will wipe legacy/dummy student data and keep clean CI-1, CI-2, CY (Cyber Security) classes ready for your upload.")) return
-    setResetting(true)
-    try {
-      const res = await apiFetch("/data/reset", { method: "POST" })
-      const data = await res.json().catch(() => null)
-      if (res.ok) {
-        toast({
-          title: "Clean Slate Initialized",
-          description: "Classes CI-1, CI-2, CY (Cyber Security) are ready. Legacy demo cache cleared.",
-        })
-        loadStats()
-      } else {
-        toast({ title: "Reset Failed", description: data?.detail ?? "Could not reset.", variant: "destructive" })
-      }
-    } catch {
-      toast({ title: "Reset Failed", description: "Network error", variant: "destructive" })
-    } finally {
-      setResetting(false)
-    }
-  }
-
   const totalStudents = stats?.total_students ?? 0
   const eligibleShare = totalStudents > 0 ? Math.round(((stats?.eligible ?? 0) / totalStudents) * 100) : 0
   const borderlineShare = totalStudents > 0 ? Math.round(((stats?.borderline ?? 0) / totalStudents) * 100) : 0
@@ -474,17 +449,6 @@ export default function Dashboard() {
                   <Upload className="h-3.5 w-3.5 shrink-0" />
                   <span>Upload Data</span>
                 </Link>
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={handleResetData}
-                disabled={resetting}
-                className="gap-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors duration-200"
-                title="Reset legacy data to clean CI-1, CI-2, CY state"
-              >
-                {resetting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                <span>Clean Slate</span>
               </Button>
             </div>
           </header>

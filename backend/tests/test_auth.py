@@ -145,80 +145,40 @@ def test_unknown_role_defaults_to_viewer(client):
     assert "role 'viewer' is not authorized" in data["detail"]["error"]["message"].lower()
 
 
-def test_demo_auth_disabled_by_default(client, monkeypatch):
-    """When ENABLE_DEV_DEMO_AUTH is disabled or missing, demo login returns HTTP 403."""
-    monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "false")
-    res = client.post("/auth/demo-login", json={"email": "coord@eduduty.ac.in"})
-    assert res.status_code == 403
-    data = res.json()
-    assert data["detail"]["error"]["code"] == "DEMO_AUTH_DISABLED"
-
-
-def test_demo_auth_production_fail_closed(client, monkeypatch):
-    """In production environments, demo login must fail closed with HTTP 403 regardless of flags."""
-    monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "true")
-    monkeypatch.setenv("APP_ENV", "production")
-    res = client.post("/auth/demo-login", json={"email": "coord@eduduty.ac.in"})
-    assert res.status_code == 403
-    data = res.json()
-    assert data["detail"]["error"]["code"] == "DEMO_AUTH_DISABLED"
-
-
-def test_demo_auth_unauthorized_email_rejected(client, monkeypatch):
-    """Attempting to log into an arbitrary or unwhitelisted email is rejected with HTTP 401."""
+def test_demo_login_and_legacy_routes_removed(client, monkeypatch):
+    """Removed demo and reset endpoints must return 404 or 405 regardless of env flags."""
     monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "true")
     monkeypatch.setenv("APP_ENV", "development")
-    res = client.post("/auth/demo-login", json={"email": "intruder@malicious.com"})
-    assert res.status_code == 401
-    data = res.json()
-    assert data["detail"]["error"]["code"] == "INVALID_DEMO_ACCOUNT"
+
+    res_demo = client.post("/auth/demo-login", json={"email": "coord@eduduty.ac.in"})
+    assert res_demo.status_code in (403, 404, 405)
+
+    res_legacy_login = client.post("/auth/login", json={"email": "coord@eduduty.ac.in", "role": "SUPER_ADMIN"})
+    assert res_legacy_login.status_code in (403, 404, 405)
+
+    res_reset = client.post("/data/reset")
+    assert res_reset.status_code in (403, 404, 405)
 
 
-def test_demo_auth_role_escalation_impossible(client, monkeypatch):
-    """Client cannot inject or escalate roles via demo-login."""
-    monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "true")
+def test_legacy_auth_get_current_user_always_rejects_missing_token(monkeypatch):
+    """Legacy auth.get_current_user must never fall back to dev@eduduty.local even if AUTH_DISABLED=true."""
+    from fastapi import HTTPException
+    monkeypatch.setenv("ENV", "local")
     monkeypatch.setenv("APP_ENV", "development")
-    res = client.post(
-        "/auth/demo-login",
-        json={"email": "viewer@eduduty.ac.in", "role": "SUPER_ADMIN", "is_admin": True}
-    )
-    assert res.status_code == 200
-    token_data = res.json()
-    assert token_data["user"]["role"] == "VIEWER"
-
-    token = token_data["access_token"]
-    res_seating = client.post(
-        "/mst/seating/generate",
-        json={"mst_exam_id": 1, "room_ids": [1]},
-        headers={"Authorization": f"Bearer {token}"}
-    )
-    assert res_seating.status_code == 403
-    assert res_seating.json()["detail"]["error"]["code"] == "FORBIDDEN"
+    monkeypatch.setenv("AUTH_DISABLED", "true")
+    with pytest.raises(HTTPException) as exc_info:
+        auth.get_current_user(credentials=None, db=None)
+    assert exc_info.value.status_code == 401
 
 
-def test_demo_auth_valid_session_end_to_end(client, monkeypatch):
-    """Legitimate demo login for coordinator returns a verified token."""
-    monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "true")
-    monkeypatch.setenv("APP_ENV", "development")
-    res = client.post("/auth/demo-login", json={"email": "coord@eduduty.ac.in"})
-    assert res.status_code == 200
-    token_data = res.json()
-    assert "access_token" in token_data
-    token = token_data["access_token"]
-
-    res_exams = client.get("/mst/exams", headers={"Authorization": f"Bearer {token}"})
-    assert res_exams.status_code == 200
-    assert isinstance(res_exams.json(), list)
-
-
-def test_auth_status_endpoint(client, monkeypatch):
-    """GET /auth/status accurately reports configuration without leaking secrets."""
+def test_auth_status_endpoint_always_reports_demo_disabled(client, monkeypatch):
+    """GET /auth/status always reports demo auth disabled without leaking secrets."""
     monkeypatch.setenv("ENABLE_DEV_DEMO_AUTH", "true")
     monkeypatch.setenv("APP_ENV", "development")
     res = client.get("/auth/status")
     assert res.status_code == 200
     data = res.json()
-    assert data["demo_auth_enabled"] is True
-    assert len(data["demo_accounts"]) >= 4
+    assert data["demo_auth_enabled"] is False
+    assert data["demo_accounts"] == []
     assert "secret" not in str(data).lower()
     assert "access_token" not in str(data)

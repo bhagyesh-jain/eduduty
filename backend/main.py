@@ -233,50 +233,14 @@ def health_check():
     }
 
 
-class DemoLoginRequest(BaseModel):
-    email: str
-
-
-@app.post("/auth/login", response_model=auth.TokenResponse)
-def login(req: auth.LoginRequest, db: Session = Depends(get_db)):
-    if is_production_env():
-        raise HTTPException(
-            status_code=403,
-            detail="Local development login is disabled in production.",
-        )
-    role = (req.role or "coordinator").lower()
-    user = db.query(models.User).filter_by(email=req.email).first()
-    if not user:
-        user = models.User(name=req.name or req.email.split("@")[0], role=role, email=req.email)
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-    token = auth.create_jwt_token(user.id, user.role, user.email, user.name)
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "role": user.role,
-        "user_id": user.id,
-        "name": user.name,
-    }
-
-
 @app.get("/auth/status")
 def auth_status():
-    """Return public authentication provider configuration and demo mode status."""
+    """Return public authentication provider configuration (demo auth permanently disabled)."""
     import core.security as sec
     return {
         "supabase_configured": bool(sec.is_supabase_auth_configured()),
-        "demo_auth_enabled": sec.is_demo_auth_enabled(),
-        "demo_accounts": [
-            {
-                "email": email,
-                "name": acc["name"],
-                "role": acc["role"],
-                "description": f"Role: {acc['role']}" + (f" (Faculty #{acc['faculty_id']})" if acc.get("faculty_id") else ""),
-            }
-            for email, acc in sec.DEMO_ACCOUNTS.items()
-        ] if sec.is_demo_auth_enabled() else [],
+        "demo_auth_enabled": False,
+        "demo_accounts": [],
     }
 
 
@@ -291,69 +255,6 @@ def auth_me(current_user: models.User = Depends(get_current_user)):
         "role": current_user.role,
         "faculty_id": current_user.faculty_id,
     }
-
-
-@app.post("/auth/demo-login")
-def demo_login(req: DemoLoginRequest, db: Session = Depends(get_db)):
-    """
-    Development-only demo login endpoint.
-    Strictly restricted to preconfigured demo identities.
-    Fails closed if ENABLE_DEV_DEMO_AUTH is disabled or if requested email is unauthorized.
-    """
-    import core.security as sec
-    if not sec.is_demo_auth_enabled():
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": {
-                    "code": "DEMO_AUTH_DISABLED",
-                    "message": "Demo authentication is disabled in this environment.",
-                }
-            },
-        )
-    try:
-        token_data = sec.create_demo_jwt(req.email)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=401,
-            detail={
-                "error": {
-                    "code": "INVALID_DEMO_ACCOUNT",
-                    "message": str(e),
-                }
-            },
-        )
-    except PermissionError as e:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": {
-                    "code": "DEMO_AUTH_DISABLED",
-                    "message": str(e),
-                }
-            },
-        )
-
-    email_clean = req.email.strip().lower()
-    acc = sec.DEMO_ACCOUNTS[email_clean]
-    user = db.query(models.User).filter_by(email=email_clean).first()
-    if not user:
-        user = models.User(
-            supabase_uid=acc["sub"],
-            name=acc["name"],
-            role=acc["role"],
-            email=email_clean,
-            faculty_id=acc.get("faculty_id"),
-        )
-        db.add(user)
-        db.commit()
-    else:
-        if user.role != acc["role"] or user.faculty_id != acc.get("faculty_id"):
-            user.role = acc["role"]
-            user.faculty_id = acc.get("faculty_id")
-            db.commit()
-
-    return token_data
 
 
 # ── Attendance upload ──────────────────────────────────────────────────────────
@@ -3050,21 +2951,4 @@ def update_mst_exam(
     }
 
 
-# ── System Data Management & Fresh Reset ─────────────────────────────────────
 
-@app.post("/data/reset")
-def reset_system_data(
-    user: models.User = Depends(require_permission("system.manage")),
-    db: Session = Depends(get_db)
-):
-    """
-    Wipes legacy seed and cached demo data (old CI21, dummy students, duplicate exams)
-    and initializes clean distinct classes: CI-1, CI-2, CY (Cyber Security).
-    Prepares system for fresh user spreadsheet uploads.
-    """
-    try:
-        from reset_data import reset_to_fresh_state
-        res = reset_to_fresh_state(preserve_rooms_and_faculty=True)
-        return res
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Reset failed: {exc}")

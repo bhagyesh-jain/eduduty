@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Starts the EduDuty development stack (FastAPI backend and Next.js frontend).
 
@@ -256,36 +256,24 @@ if ($frontendPortConflict.Count -gt 0) {
 }
 Write-Host "  -> Ports 8000 and 3000 are free." -ForegroundColor Green
 
-# ── 2. Check Database Configuration ──────────────────────────────────────────
-Write-Host "[2/5] Validating database configuration..." -ForegroundColor White
-$demoDbPath = Join-Path $RootDir "backend\eduduty_demo.db"
+# ── 2. Check Environment Configuration ───────────────────────────────────────
+Write-Host "[2/5] Validating environment configuration..." -ForegroundColor White
 $backendEnvPath = Join-Path $RootDir "backend\.env"
 
-if (-not (Test-Path $demoDbPath)) {
-    Write-Host ""
-    Write-Host "[ERROR] Demo database not found at '$demoDbPath'." -ForegroundColor Red
-    Write-Host "Action Required: Generate the demo database before starting:" -ForegroundColor Yellow
-    Write-Host "  cd backend && python seed_demo_data.py" -ForegroundColor Yellow
-    Write-Host ""
-    exit 1
-}
-
 if (-not (Test-Path $backendEnvPath)) {
-    $backendEnvExamplePath = Join-Path $RootDir "backend\.env.example"
     Write-Host ""
     Write-Host "[ERROR] Backend environment configuration file not found at '$backendEnvPath'." -ForegroundColor Red
-    Write-Host "Action Required: Create backend/.env from backend/.env.example before starting:" -ForegroundColor Yellow
+    Write-Host "Action Required: Create backend/.env from backend/.env.example and configure DATABASE_URL and Supabase Auth:" -ForegroundColor Yellow
     Write-Host "  Copy-Item backend\.env.example backend\.env" -ForegroundColor Yellow
     Write-Host ""
     exit 1
 }
 
 $envContent = Get-Content $backendEnvPath -Raw
-if ($envContent -notmatch "DATABASE_URL=sqlite:///\./eduduty_demo\.db") {
-    Write-Warning "backend/.env does not appear to point to 'sqlite:///./eduduty_demo.db'."
-    Write-Warning "Ensure DATABASE_URL=sqlite:///./eduduty_demo.db is set to avoid touching eduduty.db."
+if ($envContent -notmatch "DATABASE_URL=") {
+    Write-Warning "backend/.env does not define DATABASE_URL. Configure your staging/dev Supabase PostgreSQL URL (or local SQLite path) before running."
 }
-Write-Host "  -> Demo database verified: backend/eduduty_demo.db" -ForegroundColor Green
+Write-Host "  -> Environment file verified: backend/.env" -ForegroundColor Green
 
 # ── 3. Check Python and Backend Dependencies ─────────────────────────────────
 Write-Host "[3/5] Locating Python runtime..." -ForegroundColor White
@@ -477,13 +465,11 @@ if ($backendReady -and $frontendReady) {
     Write-Host "  Web Application:   http://127.0.0.1:3000/login" -ForegroundColor White
     Write-Host "  FastAPI Backend:   http://127.0.0.1:8000" -ForegroundColor White
     Write-Host "  Interactive Docs:  http://127.0.0.1:8000/docs" -ForegroundColor White
-    Write-Host "  Active Database:   backend/eduduty_demo.db (SQLite Demo)" -ForegroundColor White
     Write-Host ""
-    Write-Host "Demo Personas (Single-Click Login on /login):" -ForegroundColor Cyan
-    Write-Host "  1. Exam Coordinator : coord@eduduty.ac.in" -ForegroundColor White
-    Write-Host "  2. Faculty Member    : faculty@eduduty.ac.in (Prof. Test Faculty)" -ForegroundColor White
-    Write-Host "  3. Super Admin       : admin@eduduty.ac.in" -ForegroundColor White
-    Write-Host "  4. Read-Only Viewer  : viewer@eduduty.ac.in" -ForegroundColor White
+    Write-Host "Authentication:" -ForegroundColor Cyan
+    Write-Host "  Demo authentication has been removed. Sign in on /login with a real Supabase Auth account." -ForegroundColor White
+    Write-Host "  Ensure SUPABASE_URL (backend/.env) and NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY" -ForegroundColor White
+    Write-Host "  (frontend/.env.local) point to your dev/staging Supabase project." -ForegroundColor White
     Write-Host ""
     Write-Host "To stop both services:" -ForegroundColor Yellow
     Write-Host "  Run:  .\start-dev.ps1 -Stop" -ForegroundColor Yellow

@@ -199,35 +199,6 @@ export default function AttendanceUpload() {
     }
   }
 
-  const [resetting, setResetting] = useState(false)
-
-  const handleResetToFresh = async () => {
-    if (!confirm("Reset database to clean fresh state? This will wipe legacy/dummy student data and keep clean CI-1, CI-2, CY (Cyber Security) classes ready for your upload.")) return
-    setResetting(true)
-    try {
-      const res = await apiFetch('/data/reset', { method: 'POST' })
-      if (res.ok) {
-        toast({
-          title: "Clean Slate Initialized",
-          description: "Classes CI-1, CI-2, CY (Cyber Security) are ready. All legacy cache has been removed.",
-        })
-        setUploadResult(null)
-        setFile(null)
-        loadBatches()
-        apiFetch('/classes')
-          .then(r => r.ok ? r.json() : [])
-          .then(setClasses)
-          .catch(() => {})
-      } else {
-        toast({ title: "Reset Failed", description: await getApiErrorMessage(res, "Could not reset data."), variant: "destructive" })
-      }
-    } catch {
-      toast({ title: "Reset Failed", description: "Network error.", variant: "destructive" })
-    } finally {
-      setResetting(false)
-    }
-  }
-
   return (
     <div className="space-y-6 animate-in pb-8">
       <div>
@@ -456,22 +427,6 @@ export default function AttendanceUpload() {
                 </div>
               )}
             </CardContent>
-            <div className="p-4 border-t bg-muted/10 space-y-2">
-              <div className="text-[11px] text-muted-foreground flex items-center justify-between">
-                <span>Start from scratch?</span>
-                <span className="font-semibold text-primary">CI-1 · CI-2 · CY</span>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                className="w-full text-xs gap-1.5 border-destructive/30 text-destructive hover:bg-destructive/10 hover:border-destructive"
-                onClick={handleResetToFresh}
-                disabled={resetting}
-              >
-                {resetting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                Reset All &amp; Clean Slate
-              </Button>
-            </div>
           </Card>
         </div>
       </div>

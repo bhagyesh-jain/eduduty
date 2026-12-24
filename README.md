@@ -23,24 +23,20 @@ graph TD
     Client["Browser (Desktop / Mobile Viewport)"]
     Next["Next.js 14 Frontend (:3000)<br/>React 18 · TailwindCSS · Base-UI · Lucide"]
     FastAPI["FastAPI Backend (:8000)<br/>Python 3.11 · SQLAlchemy · Pydantic"]
-    SQLite["SQLite Demo DB<br/>(backend/eduduty_demo.db)"]
-    PG["PostgreSQL (Production/Security Tests)<br/>Row-Level Security & Trusted Identity"]
+    Supabase["Supabase PostgreSQL<br/>Row-Level Security & Trusted Identity"]
 
     Client -->|HTTP / React UI| Next
     Next -->|apiFetch Bearer JWT| FastAPI
-    FastAPI -->|SQLAlchemy ORM| SQLite
-    FastAPI -.->|Optional RLS / Test Pool| PG
+    FastAPI -->|SQLAlchemy ORM| Supabase
 ```
 
 ### Technology Stack
 - **Frontend:** Next.js 14 (App Router), React 18, TailwindCSS, Base-UI, Lucide React, TypeScript.
 - **Backend:** FastAPI, Python 3.11, SQLAlchemy 2.0, Pydantic, Uvicorn.
-- **Authentication:** Dual-mode authentication architecture:
-  1. Supabase Auth (Native Bearer JWT with HMAC-SHA256 signature verification).
-  2. Safe Local Dev Demo Authentication (predefined development identities strictly gated by environment flags).
+- **Authentication:** Supabase Auth (Native Bearer JWT verification via JWKS / HMAC-SHA256). Demo login and local development auth fallbacks have been removed.
 - **Database:**
-  - Local Dev & Demo: SQLite (`backend/eduduty_demo.db`).
-  - Production / Security Testing: PostgreSQL 16 with Row-Level Security (RLS) and HMAC-signed trusted identity context.
+  - Runtime & Production: Supabase PostgreSQL 16 with Row-Level Security (RLS) and HMAC-signed trusted identity context.
+  - Automated Tests: Isolated temporary SQLite test databases and optional PostgreSQL RLS test container.
 
 ---
 
@@ -93,18 +89,19 @@ Copy-Item backend/.env.example backend/.env
 # cp backend/.env.example backend/.env
 ```
 
-`backend/.env`, `backend/eduduty.db`, and `backend/eduduty_demo.db` are excluded from Git via `.gitignore`.
+`backend/.env`, `frontend/.env.local`, and any local `*.db` files are excluded from Git via `.gitignore`.
 
 ### Backend (`backend/.env`)
 | Variable | Description | Default / Example |
 |---|---|---|
-| `DATABASE_URL` | SQLAlchemy connection string. Points to the demo SQLite DB for local dev. | `sqlite:///./eduduty_demo.db` |
-| `ENVIRONMENT` | Environment mode (`development` or `production`). | `development` |
+| `DATABASE_URL` | SQLAlchemy PostgreSQL connection string (Supabase transaction pooler `:6543` for runtime, session pooler `:5432` for migrations). | `postgresql+psycopg2://...` |
+| `AI_READER_DATABASE_URL` | Dedicated least-privilege read-only PostgreSQL URL for AI query execution (required in production). | `postgresql+psycopg2://...` |
 | `APP_ENV` | Application environment gate. Set to `production` in production. | `development` |
-| `ENABLE_DEV_DEMO_AUTH` | Enables development-only demo accounts on `/auth/demo-login`. Automatically disabled if `APP_ENV=production`. | `true` |
-| `SUPABASE_JWT_SECRET` | Secret key used to verify Supabase JWT signatures (min 16 characters). | Placeholder for dev |
-| `SUPABASE_JWT_ISSUER` | Expected JWT issuer claim (`iss`). | `https://test.supabase.co/auth/v1` |
+| `SUPABASE_URL` | Supabase project URL for Auth JWKS verification. | `https://<project-ref>.supabase.co` |
+| `SUPABASE_JWT_SECRET` | Optional legacy HS256 JWT secret (min 16 characters, if not using JWKS). | *(optional with JWKS)* |
+| `SUPABASE_JWT_ISSUER` | Expected JWT issuer claim (`iss`). | `https://<project-ref>.supabase.co/auth/v1` |
 | `SUPABASE_JWT_AUDIENCE`| Expected JWT audience claim (`aud`). | `authenticated` |
+| `EDUDUTY_RLS_HMAC_SECRET` | HMAC secret used to sign trusted PostgreSQL RLS identity context (min 32 bytes hex). | *(generated via `secrets.token_hex(32)`)* |
 | `GROQ_API_KEY` | Optional API key for Groq AI inference. | *(optional)* |
 | `GEMINI_API_KEY` | Optional API key for Google Gemini AI inference. | *(optional)* |
 
@@ -112,8 +109,8 @@ Copy-Item backend/.env.example backend/.env
 | Variable | Description | Default / Example |
 |---|---|---|
 | `NEXT_PUBLIC_API_URL` | Base URL of the FastAPI backend. | `http://localhost:8000` |
-| `NEXT_PUBLIC_SUPABASE_URL` | Public URL for Supabase project (if using Supabase Auth). | `http://localhost:54321` |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anon key (safe for public client exposure). | *(optional in demo mode)* |
+| `NEXT_PUBLIC_SUPABASE_URL` | Public URL for Supabase project (required for login). | `https://<project-ref>.supabase.co` |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anon key (safe for public client exposure; required for login). | `<supabase-anon-key>` |
 
 ---
 
@@ -128,12 +125,12 @@ The repository includes a PowerShell startup script `start-dev.ps1` at the root.
 
 **What it does:**
 1. Checks for port conflicts on `8000` and `3000` and reports actionable remediation if occupied.
-2. Validates that `backend/eduduty_demo.db` exists and is selected.
+2. Validates that `backend/.env` exists and defines `DATABASE_URL=`.
 3. Detects Python runtime (virtual environment or system) and verifies required packages.
 4. Checks Node.js runtime and validates `frontend/node_modules`.
 5. Spawns two independent terminal windows for backend and frontend so logs remain visible.
 6. Polls backend health (`http://127.0.0.1:8000/health`) and frontend readiness (`http://127.0.0.1:3000/login`) with bounded timeouts.
-7. Prints a summary banner with clickable demo personas.
+7. Prints a summary banner noting that sign-in requires a real Supabase Auth account.
 
 ### Stopping Services
 ```powershell
@@ -147,23 +144,25 @@ Or simply close the two spawned terminal windows.
 
 | Service | URL | Expected Response |
 |---|---|---|
-| **Web Portal** | `http://127.0.0.1:3000/login` | HTTP 200 (Login page with demo login cards) |
+| **Web Portal** | `http://127.0.0.1:3000/login` | HTTP 200 (Supabase email/password sign-in page) |
 | **Backend Health** | `http://127.0.0.1:8000/health` | `{"status": "ok", "environment": "development"}` |
-| **Auth Status** | `http://127.0.0.1:8000/auth/status` | `{"supabase_configured": true, "demo_auth_enabled": true, ...}` |
+| **Auth Status** | `http://127.0.0.1:8000/auth/status` | `{"supabase_configured": true, "demo_auth_enabled": false, "demo_accounts": []}` |
 | **Interactive API Docs** | `http://127.0.0.1:8000/docs` | Swagger UI with OpenAPI specification |
 
 ---
 
-## 7. Demo Personas & Permissions
+## 7. Authentication & Role Permissions
 
-When `ENABLE_DEV_DEMO_AUTH=true` is configured in development, clicking any demo persona on the `/login` screen automatically signs you in:
+Sign-in requires a provisioned **Supabase Auth** account (`email` and `password`). Roles are read from Supabase `app_metadata.role` (and the linked PostgreSQL `users` table):
 
-| Persona | Demo Account Email | Intended Role | Key Capabilities |
-|---|---|---|---|
-| **Exam Coordinator** | `coord@eduduty.ac.in` | `EXAM_COORDINATOR` | Full exam status, eligibility overrides, duty scheduling, dual-absence alerts, attendance imports. |
-| **Faculty Member** | `faculty@eduduty.ac.in` | `FACULTY` | Personal invigilation duties, assigned teaching commitments, exam roll-call. (Upload Attendance and Settings hidden). |
-| **Super Admin** | `admin@eduduty.ac.in` | `SUPER_ADMIN` | System administration, AI & infrastructure metrics, global RBAC management. |
-| **Read-Only Viewer** | `viewer@eduduty.ac.in` | `VIEWER` | Observational read-only mode, institutional metrics, class breakdowns. Mutation routes and action buttons omitted. |
+| Role | Key Capabilities |
+|---|---|
+| **`EXAM_COORDINATOR`** | Full exam status, eligibility overrides, duty scheduling, dual-absence alerts, attendance imports. |
+| **`FACULTY`** | Personal invigilation duties, assigned teaching commitments, exam roll-call. (Upload Attendance and Settings hidden). |
+| **`SUPER_ADMIN`** | System administration, AI & infrastructure metrics, global RBAC management. |
+| **`VIEWER`** | Observational read-only mode, institutional metrics, class breakdowns. Mutation routes and action buttons omitted. |
+
+To provision an initial Super Admin account after running Alembic migrations, create the user in Supabase Auth and run `backend/provision_super_admin.py` with the user's Supabase UID, email, and name.
 
 ---
 
@@ -200,18 +199,11 @@ npm run build
 
 ---
 
-## 9. Databases: Demo DB vs. Original DB
+## 9. Database Policy
 
-| Database | Path | Size | Description |
-|---|---|---|---|
-| **Original Database** | `backend/eduduty.db` | Exactly 180,224 bytes | **Preserved untouched byte-for-byte.** Initial repository database schema with 0 rows. Never modified or overwritten. |
-| **Demo Database** | `backend/eduduty_demo.db` | ~196,608 bytes | Seeded development database containing 105 realistic institutional records across 12 tables (exams, classes, students, duties, timetables, and audit logs). Used by default for all local development. |
-
-To regenerate or re-seed the demo database at any time:
-```powershell
-cd backend
-python seed_demo_data.py
-```
+- **Production & Active Environments:** Use **Supabase PostgreSQL** with schema managed exclusively by Alembic migrations (`cd backend; python -m alembic upgrade head`).
+- **No Demo Databases or Auto-Seeding:** Demo databases (`eduduty_demo.db`), demo seed scripts, and destructive reset endpoints (`/data/reset`) have been removed from the repository.
+- **No SQLite Migration to Production:** Do not track or commit `*.db` files in Git and never import local institutional SQLite copies into Supabase production.
 
 ---
 
@@ -224,23 +216,23 @@ python seed_demo_data.py
   Ensure your virtual environment is active or run:
   `pip install -r backend/requirements.txt`
 - **Missing Frontend Packages:**
-  Run `cd frontend && npm install`.
-- **Supabase Local Service Offline:**
-  EduDuty automatically falls back to development demo authentication when Supabase is not running. Single-click login on `/login` works out of the box.
+  Run `cd frontend; npm install`.
+- **Login Fails or Supabase Not Configured:**
+  Demo authentication has been removed. Confirm `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` are set in `frontend/.env.local`, `SUPABASE_URL` is set in `backend/.env`, and the user exists in Supabase Auth.
 - **Missing Backend Environment Configuration:**
   If `backend/.env` is missing, copy the template before launching:
   `Copy-Item backend/.env.example backend/.env`
-- **Database URL Warning:**
-  Verify that `backend/.env` contains `DATABASE_URL=sqlite:///./eduduty_demo.db`. Never set it to `eduduty.db`.
+- **Database Connection Error:**
+  Verify that `backend/.env` contains a valid PostgreSQL `DATABASE_URL` (use port `:6543` for Supabase transaction pooler at runtime and port `:5432` for Alembic migrations).
 
 ---
 
 ## 11. Current Limitations & Production Deployment Cautions
 
-1. **Development Demo Authentication:**
-   Demo authentication (`/auth/demo-login`) is strictly designed for local development. In any production deployment, `APP_ENV=production` and `ENABLE_DEV_DEMO_AUTH=false` must be configured.
+1. **No Demo Auth / Fail-Closed Production:**
+   Demo authentication and `/data/reset` have been removed. Production deployments must set `APP_ENV=production` and must not set `ENABLE_DEV_DEMO_AUTH=true` (startup fails closed if enabled).
 2. **Secret Management:**
-   Ensure `SUPABASE_JWT_SECRET` is set to your production Supabase project's secret in production. Never commit `.env` files containing production secrets.
+   Ensure `EDUDUTY_RLS_HMAC_SECRET`, database credentials, and Supabase configuration are stored only in deployment environment variables. Never commit `.env` files containing real secrets.
 3. **Multi-Institution Tenancy:**
    EduDuty is currently configured for single-institution deployment. Multi-tenant partitioning requires institutional tenant scoping.
 4. **Teaching vs. Exam Schedule Overlap Badges:**
