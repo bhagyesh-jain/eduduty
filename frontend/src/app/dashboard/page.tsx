@@ -2,19 +2,26 @@
 
 import { useCallback, useEffect, useState } from "react"
 import Link from "next/link"
+import { MotionConfig } from "motion/react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import {
   Users, CheckCircle2, Clock, CalendarDays, Upload, PenLine, Activity,
-  ServerOff, Armchair, ArrowUpRight, Sparkles, AlertTriangle,
-  ShieldCheck, ClipboardList, TrendingUp, UserCheck, BadgeAlert,
-  Trash2, RefreshCw, Server, Shield, Calendar, BookOpen, Eye
+  ServerOff, Armchair, ArrowUpRight, AlertTriangle,
+  ShieldCheck, ClipboardList, UserCheck, BadgeAlert,
+  Trash2, RefreshCw, Server, Shield, Calendar, BookOpen, Eye, Settings
 } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
 import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
 import { cn } from "@/lib/utils"
+import {
+  AnimatedNumber,
+  DonutRing,
+  MeterBar,
+  RevealItem,
+} from "@/components/dashboard/motion-primitives"
 
 type ActivityItem = {
   kind: string
@@ -97,25 +104,55 @@ function timeAgo(iso: string | null): string {
   return days === 1 ? "yesterday" : `${days}d ago`
 }
 
-function StatCard({
-  title, value, sub, icon: Icon, colorClass, iconBg
+function KpiCard({
+  label,
+  value,
+  decimals = 0,
+  suffix = "",
+  sub,
+  icon: Icon,
+  dotClass,
+  barPct,
+  barColorClass,
+  delay,
 }: {
-  title: string; value: string | number; sub?: string
-  icon: React.ElementType; colorClass: string; iconBg: string
+  label: string
+  value: number
+  decimals?: number
+  suffix?: string
+  sub: string
+  icon: React.ElementType
+  dotClass: string
+  barPct?: number
+  barColorClass?: string
+  delay: number
 }) {
   return (
-    <Card className={`border shadow-sm transition-all duration-200 hover:shadow-md hover:-translate-y-0.5 ${colorClass}`}>
-      <CardContent className="p-5 flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-[11px] font-bold uppercase tracking-widest text-current/70 truncate">{title}</div>
-          <div className="text-3xl font-extrabold font-mono mt-1.5 tabular-nums">{value}</div>
-          {sub && <div className="text-xs mt-1 text-current/60 truncate">{sub}</div>}
-        </div>
-        <div className={`h-12 w-12 rounded-2xl flex items-center justify-center shrink-0 ${iconBg}`}>
-          <Icon className="h-5 w-5" />
-        </div>
-      </CardContent>
-    </Card>
+    <RevealItem delay={delay}>
+      <Card className="border border-border bg-card shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none ring-0 transition-colors duration-200 hover:border-foreground/20">
+        <CardContent className="p-5 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className={cn("h-2 w-2 rounded-full shrink-0", dotClass)} aria-hidden="true" />
+              <span className="text-[13px] font-medium text-muted-foreground truncate">{label}</span>
+            </div>
+            <Icon className="h-4 w-4 text-muted-foreground/75 shrink-0" />
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <AnimatedNumber
+              value={value}
+              decimals={decimals}
+              suffix={suffix}
+              className="text-3xl font-semibold tracking-tight text-foreground leading-none"
+            />
+          </div>
+          {typeof barPct === "number" && barColorClass && (
+            <MeterBar pct={barPct} colorClass={barColorClass} />
+          )}
+          <p className="text-xs text-muted-foreground leading-snug truncate">{sub}</p>
+        </CardContent>
+      </Card>
+    </RevealItem>
   )
 }
 
@@ -206,7 +243,6 @@ export default function Dashboard() {
         const isSuperAdmin = role === "SUPER_ADMIN"
         const revalidateOpts = { bypassCache: true }
 
-        // 1-3. Parallelize core stats, exams, and role-specific health/follow-up endpoints
         const [statsRes, examsRes, followUpData, aiHealthData, sysHealthData] = await Promise.all([
           apiFetch("/dashboard/stats", revalidateOpts),
           apiFetch("/mst/exams", revalidateOpts),
@@ -241,7 +277,6 @@ export default function Dashboard() {
         if (isMounted && aiHealthData) setAiHealth(aiHealthData)
         if (isMounted && sysHealthData) setSysHealth(sysHealthData)
 
-        // 4. Faculty-specific duties and timetable (parallelized across exams & classes)
         if (role === "FACULTY") {
           if (facultyId == null) {
             if (isMounted) {
@@ -309,7 +344,6 @@ export default function Dashboard() {
     }
 
     loadDashboardData()
-    // Periodic poll every 15s (skipped when tab is hidden)
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return
       loadStats()
@@ -343,615 +377,929 @@ export default function Dashboard() {
     }
   }
 
-  const dutyPct = stats?.active_duty?.total
-    ? Math.round((stats.active_duty.assigned / stats.active_duty.total) * 100)
-    : 0
+  const totalStudents = stats?.total_students ?? 0
+  const eligibleShare = totalStudents > 0 ? Math.round(((stats?.eligible ?? 0) / totalStudents) * 100) : 0
+  const borderlineShare = totalStudents > 0 ? Math.round(((stats?.borderline ?? 0) / totalStudents) * 100) : 0
+  const ineligibleShare = totalStudents > 0 ? Math.round(((stats?.ineligible ?? 0) / totalStudents) * 100) : 0
+  const assessedCount = (stats?.eligible ?? 0) + (stats?.borderline ?? 0) + (stats?.ineligible ?? 0)
+  const unassessedCount = Math.max(0, totalStudents - assessedCount)
+
+  const dutyTotal = stats?.active_duty?.total ?? 0
+  const dutyAssigned = stats?.active_duty?.assigned ?? 0
+  const dutyUnfilled = stats?.active_duty?.unfilled ?? 0
+  const dutyPct = dutyTotal > 0 ? Math.round((dutyAssigned / dutyTotal) * 100) : 0
+
+  const dutyRingColor =
+    dutyPct === 100
+      ? "stroke-emerald-600 dark:stroke-emerald-400"
+      : dutyPct >= 50
+      ? "stroke-primary"
+      : "stroke-amber-500 dark:stroke-amber-400"
+
+  const dutyBarColor =
+    dutyPct === 100
+      ? "bg-emerald-600 dark:bg-emerald-400"
+      : dutyPct >= 50
+      ? "bg-primary"
+      : "bg-amber-500 dark:bg-amber-400"
 
   return (
-    <div className="space-y-7 animate-in pb-8">
+    <MotionConfig reducedMotion="user">
+      <div className="max-w-7xl mx-auto space-y-6 pb-10">
 
-      {/* ── Hero Banner ─────────────────────────────────────────────────────── */}
-      <div className="relative overflow-hidden rounded-2xl border border-primary/25 bg-gradient-to-br from-primary/10 via-card to-primary/5 p-6 sm:p-8 shadow-sm">
-        {/* Decorative blobs */}
-        <div className="absolute -top-12 -right-12 h-40 w-40 rounded-full bg-primary/15 blur-3xl pointer-events-none" />
-        <div className="absolute -bottom-8 -left-8 h-28 w-28 rounded-full bg-primary/10 blur-2xl pointer-events-none" />
-
-        <div className="relative flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="space-y-2 max-w-xl">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-primary/30 bg-primary/15 text-primary text-xs font-bold tracking-wide">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>EduDuty · MST Operations Center</span>
-            </div>
-            <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground leading-tight">
-              Examination Command Center
-            </h1>
-            <p className="text-sm text-foreground/80 dark:text-zinc-300 leading-relaxed font-normal">
-              Automate eligibility audits, B1/B2 seating, conflict-free duty scheduling, and VT follow-up — partitioned cleanly across CI-1, CI-2, CY (Cyber Security).
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
-            <Button size="sm" asChild className="font-semibold shadow-md hover:shadow-lg transition-all">
-              <Link href="/attendance/tracker" className="inline-flex items-center gap-2">
-                <Armchair className="h-4 w-4 shrink-0" />
-                <span>Seating Plan</span>
-              </Link>
-            </Button>
-            <Button size="sm" variant="outline" asChild className="shadow-sm font-medium">
-              <Link href="/duties" className="inline-flex items-center gap-2">
-                <Users className="h-4 w-4 shrink-0" />
-                <span>Duty Scheduler</span>
-              </Link>
-            </Button>
-            <Button size="sm" variant="outline" asChild className="shadow-sm font-medium">
-              <Link href="/attendance/upload" className="inline-flex items-center gap-2">
-                <Upload className="h-4 w-4 shrink-0" />
-                <span>Upload Data</span>
-              </Link>
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={handleResetData}
-              disabled={resetting}
-              className="gap-2 shadow-sm font-medium border-destructive/40 text-destructive hover:bg-destructive/15 hover:border-destructive"
-              title="Reset all dummy data to clean CI-1, CI-2, CY state"
-            >
-              {resetting ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-              <span>Clean Slate</span>
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      {/* ── Backend Error ─────────────────────────────────────────────────────── */}
-      {(error || errorMessage) && !stats && (
-        <Card className="border-destructive/40 bg-destructive/10 shadow-sm">
-          <CardContent className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 py-5">
-            <div className="flex items-start gap-3.5">
-              <ServerOff className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold text-sm text-destructive">Backend Communication Notice</p>
-                <p className="text-xs text-foreground/75 mt-0.5">
-                  {errorMessage || "Unable to reach the backend API. EduDuty will automatically reconnect when available."}
-                </p>
-              </div>
-            </div>
-            <Button size="sm" variant="outline" onClick={loadStats} className="shrink-0 gap-1.5">
-              <RefreshCw className="h-3.5 w-3.5" />
-              Retry Connection
-            </Button>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* ── Skeleton ─────────────────────────────────────────────────────────── */}
-      {loading && !stats && !error && !errorMessage && (
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-          {[0, 1, 2, 3].map((i) => (
-            <Card key={i} className="animate-pulse bg-muted/20 border-border/50">
-              <CardContent className="p-6">
-                <div className="h-3 w-24 bg-muted rounded mb-4" />
-                <div className="h-9 w-16 bg-muted rounded" />
-                <div className="h-2.5 w-32 bg-muted/60 rounded mt-3" />
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-      )}
-
-      {/* ── Live KPI Grid ─────────────────────────────────────────────────────── */}
-      {stats && (
-        <>
-          {/* Exam label pill & role indicator */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-primary/10 border border-primary/20 text-primary text-xs font-bold">
-                <TrendingUp className="h-3 w-3" />
-                Active Exam: {stats.exam_label}
-              </div>
-              <div className="text-xs text-muted-foreground">
-                {stats.per_class.length} class{stats.per_class.length !== 1 ? "es" : ""} · {stats.total_students} students
-              </div>
-              {role && (
-                <Badge variant="secondary" className="text-[10px] font-mono">
-                  {role.replace("_", " ")}
-                </Badge>
-              )}
-              {user?.email && (
-                <span className="text-xs text-muted-foreground">{user.email}</span>
-              )}
-            </div>
-            {role === "VIEWER" && (
-              <div className="flex items-center gap-2 text-xs text-muted-foreground bg-muted/60 border rounded-lg px-3 py-1.5">
-                <Eye className="h-4 w-4 text-muted-foreground shrink-0" />
-                <span>Observational Read-Only Mode</span>
-              </div>
-            )}
-          </div>
-
-          {/* ══════════════════════════════════════════════════════════════════
-              ROLE VIEW: SUPER ADMIN
-             ══════════════════════════════════════════════════════════════════ */}
-          {role === "SUPER_ADMIN" && (
-            <div className="grid gap-4 sm:grid-cols-3">
-              <Card className="border-l-4 border-l-primary">
-                <CardContent className="p-4 flex items-center gap-3">
-                  <Server className="h-8 w-8 text-primary shrink-0" />
-                  <div>
-                    <p className="text-xs text-muted-foreground font-medium">AI & System Services</p>
-                    <p className="font-bold text-sm">
-                      {aiHealth?.ready ? "Operational" : aiHealth ? "AI Unconfigured" : "Checking..."}
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      {aiHealth?.active_provider ? `Provider: ${aiHealth.active_provider}` : "No AI provider active"}
-                    </p>
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card className="border-l-4 border-l-emerald-500">
-                <CardContent className="p-4 flex items-center gap-3">
-                  <UserCheck className="h-8 w-8 text-emerald-500 shrink-0" />
-                  <div>
-                    <p className="text-xs text-muted-foreground font-medium">Security & RBAC</p>
-                    <p className="font-bold text-sm">Strict Server-Enforced</p>
-                    <p className="text-[11px] text-muted-foreground">6 roles mapped</p>
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card className="border-l-4 border-l-blue-500">
-                <CardContent className="p-4 flex items-center gap-3">
-                  <Shield className="h-8 w-8 text-blue-500 shrink-0" />
-                  <div>
-                    <p className="text-xs text-muted-foreground font-medium">Data Environment</p>
-                    <p className="font-bold text-sm">
-                      {sysHealth?.database_dialect === "postgresql"
-                        ? "PostgreSQL Connected"
-                        : sysHealth?.database_dialect === "sqlite"
-                        ? "SQLite Connected"
-                        : "Backend Connected"}
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Mode: {sysHealth?.environment || "unknown"}
-                    </p>
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          {/* ══════════════════════════════════════════════════════════════════
-              ROLE VIEW: EXAM COORDINATOR
-             ══════════════════════════════════════════════════════════════════ */}
-          {role === "EXAM_COORDINATOR" && followUpStats && (
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Card className="border-amber-500/30 bg-amber-500/5">
-                <CardContent className="p-4 flex items-start gap-3">
-                  <AlertTriangle className="h-5 w-5 text-amber-500 mt-0.5 shrink-0" />
-                  <div className="space-y-1">
-                    <p className="font-semibold text-sm text-foreground">Follow-Up & VT Action Required</p>
-                    <p className="text-xs text-muted-foreground">
-                      {followUpStats.by_final_status?.action_required || 0} student(s) missed both MST examinations and require institutional intervention.
-                    </p>
-                    <Link href="/follow-up" className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-2 inline-flex items-center")}>
-                      Manage Follow-Up List
-                    </Link>
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card className="border-primary/30 bg-primary/5">
-                <CardContent className="p-4 flex items-start gap-3">
-                  <Users className="h-5 w-5 text-primary mt-0.5 shrink-0" />
-                  <div className="space-y-1">
-                    <p className="font-semibold text-sm text-foreground">Invigilation Duty Readiness</p>
-                    <p className="text-xs text-muted-foreground">
-                      {exams.length} active exam(s) configured. Automatic conflict avoidance available against teaching timetable.
-                    </p>
-                    <Link href="/duties" className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-2 inline-flex items-center")}>
-                      Open Duty Scheduler
-                    </Link>
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          {/* ══════════════════════════════════════════════════════════════════
-              ROLE VIEW: FACULTY
-             ══════════════════════════════════════════════════════════════════ */}
-          {role === "FACULTY" && (
-            <div className="grid gap-6 md:grid-cols-2">
-              <Card>
-                <CardHeader className="pb-3">
-                  <div className="flex items-center justify-between">
-                    <CardTitle className="text-base flex items-center gap-2">
-                      <Calendar className="h-4 w-4 text-primary" />
-                      My Assigned Invigilation Duties
-                    </CardTitle>
-                    <span className="text-xs font-mono bg-muted px-2 py-0.5 rounded">
-                      {myDuties.length} {myDuties.length === 1 ? "Duty" : "Duties"}
-                    </span>
-                  </div>
-                  <CardDescription>
-                    Upcoming duties scheduled for your faculty profile.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {facultyId == null ? (
-                    <div className="text-center py-6 text-sm text-muted-foreground border border-dashed rounded-lg">
-                      Your account is not linked to a faculty profile yet.
-                    </div>
-                  ) : myDuties.length === 0 ? (
-                    <div className="text-center py-6 text-sm text-muted-foreground border border-dashed rounded-lg">
-                      No invigilation duties currently assigned for upcoming exams.
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {myDuties.map((duty) => (
-                        <div
-                          key={duty.id}
-                          className="flex items-center justify-between p-3 rounded-lg border bg-card hover:bg-muted/40 transition-colors"
-                        >
-                          <div className="space-y-1">
-                            <p className="font-semibold text-sm">
-                              {duty.exam_label || "MST Exam"} · Room {duty.room_number}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              {duty.exam_date || "Scheduled Date"} {duty.time_slot ? `· ${duty.time_slot}` : ""}
-                            </p>
-                          </div>
-                          <span className="inline-flex items-center rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 px-2.5 py-0.5 text-xs font-medium">
-                            {duty.status}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-
-              <Card>
-                <CardHeader className="pb-3">
-                  <div className="flex items-center justify-between">
-                    <CardTitle className="text-base flex items-center gap-2">
-                      <BookOpen className="h-4 w-4 text-primary" />
-                      My Teaching Commitments
-                    </CardTitle>
-                    <Link href="/timetable" className={cn(buttonVariants({ variant: "link", size: "sm" }), "h-auto p-0 text-xs")}>
-                      Full Timetable
-                    </Link>
-                  </div>
-                  <CardDescription>
-                    Active teaching periods used for invigilation conflict detection.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {myTimetable.length === 0 ? (
-                    <div className="text-center py-6 text-sm text-muted-foreground border border-dashed rounded-lg">
-                      No individual teaching slots indexed for this semester version.
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {myTimetable.slice(0, 4).map((slot) => (
-                        <div
-                          key={slot.id}
-                          className="flex items-center justify-between p-2.5 rounded-lg border text-sm"
-                        >
-                          <div>
-                            <p className="font-medium text-xs">
-                              {slot.subject_code ? `${slot.subject_code} · ` : ""}
-                              {slot.subject_name || "Lecture"}
-                            </p>
-                            <p className="text-[11px] text-muted-foreground">
-                              {slot.day_of_week} {slot.period_start}–{slot.period_end}
-                              {slot.room ? ` · Room ${slot.room}` : ""}
-                            </p>
-                          </div>
-                          <span className="text-[11px] font-mono bg-muted px-2 py-0.5 rounded">
-                            Teaching
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-            <StatCard
-              title="Total Students"
-              value={stats.total_students.toLocaleString("en-IN")}
-              sub={`${stats.per_class.length} classes enrolled`}
-              icon={Users}
-              colorClass="bg-card/70 border-border/60 text-foreground"
-              iconBg="bg-primary/10 text-primary"
-            />
-            <StatCard
-              title={`${stats.exam_label} Eligible`}
-              value={stats.eligible.toLocaleString("en-IN")}
-              sub={`${stats.eligible_pct}% rate · ${stats.overrides} HOD override${stats.overrides !== 1 ? "s" : ""}`}
-              icon={CheckCircle2}
-              colorClass="bg-emerald-500/5 border-emerald-500/20 text-emerald-700 dark:text-emerald-300"
-              iconBg="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-            />
-            <StatCard
-              title="Borderline Cases"
-              value={stats.borderline.toLocaleString("en-IN")}
-              sub="45–49.9% attendance · Needs review"
-              icon={Clock}
-              colorClass="bg-amber-500/5 border-amber-500/20 text-amber-700 dark:text-amber-300"
-              iconBg="bg-amber-500/15 text-amber-700 dark:text-amber-300"
-            />
-            <StatCard
-              title="Not Eligible"
-              value={stats.ineligible.toLocaleString("en-IN")}
-              sub="Below 45% attendance threshold"
-              icon={BadgeAlert}
-              colorClass="bg-rose-500/5 border-rose-500/20 text-rose-700 dark:text-rose-300"
-              iconBg="bg-rose-500/15 text-rose-700 dark:text-rose-300"
-            />
-          </div>
-
-          {/* ── Second row: Duty + Timetable ─────────────────────────────────── */}
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {/* Active Duty Coverage */}
-            <Card className="border-border/70 shadow-sm bg-card/70 hover:shadow-md transition-all duration-200">
-              <CardHeader className="pb-2 pt-4 px-5">
-                <div className="flex items-center justify-between">
-                  <CardTitle className="text-sm font-semibold flex items-center gap-2">
-                    <UserCheck className="h-4 w-4 text-primary" />
-                    Active Duty Coverage
-                  </CardTitle>
-                  <Button variant="ghost" size="sm" asChild className="text-xs gap-1 h-7 px-2">
-                    <Link href="/duties">
-                      Manage <ArrowUpRight className="h-3 w-3" />
-                    </Link>
-                  </Button>
-                </div>
-                <CardDescription className="text-xs">
-                  {stats.exam_label} invigilation slots
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="px-5 pb-4">
-                {stats.active_duty.total === 0 ? (
-                  <p className="text-xs text-muted-foreground py-3">
-                    No duty slots created yet. Generate duties in the Duty Scheduler.
-                  </p>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="flex items-end justify-between">
-                      <div>
-                        <div className="text-3xl font-extrabold font-mono tabular-nums text-foreground">
-                          {stats.active_duty.assigned}
-                          <span className="text-lg font-medium text-muted-foreground">/{stats.active_duty.total}</span>
-                        </div>
-                        <div className="text-xs text-muted-foreground mt-0.5">slots assigned</div>
-                      </div>
-                      <div className="text-right">
-                        <Badge
-                          className={
-                            stats.active_duty.unfilled === 0
-                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/20 text-xs"
-                              : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/20 text-xs"
-                          }
-                          variant="outline"
-                        >
-                          {stats.active_duty.unfilled === 0
-                            ? "Fully Covered"
-                            : `${stats.active_duty.unfilled} Unfilled`}
-                        </Badge>
-                      </div>
-                    </div>
-                    {/* Progress bar */}
-                    <div className="w-full h-2 rounded-full bg-muted overflow-hidden">
-                      <div
-                        className={`h-full rounded-full transition-all duration-700 ${
-                          dutyPct === 100
-                            ? "bg-emerald-500"
-                            : dutyPct > 50
-                            ? "bg-primary"
-                            : "bg-amber-500"
-                        }`}
-                        style={{ width: `${dutyPct}%` }}
-                      />
-                    </div>
-                    <div className="text-xs text-muted-foreground">{dutyPct}% coverage</div>
-                  </div>
+        {/* ── Workspace Header ─────────────────────────────────────────────── */}
+        <RevealItem delay={0}>
+          <header className="flex flex-col gap-5 pb-5 border-b border-border lg:flex-row lg:items-end lg:justify-between">
+            <div className="space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display text-2xl sm:text-[28px] font-semibold tracking-[-0.025em] text-foreground leading-tight">
+                  Examination Overview
+                </h1>
+                {role === "VIEWER" && (
+                  <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                    <Eye className="h-3.5 w-3.5" />
+                    Read-only view
+                  </span>
                 )}
+              </div>
+              <p className="text-sm text-muted-foreground max-w-2xl leading-relaxed">
+                Attendance eligibility, room seating readiness, invigilation coverage, and follow-up actions across enrolled classes.
+              </p>
+              {stats && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-1 text-xs text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5 rounded-md bg-secondary px-2 py-0.5 font-medium text-secondary-foreground">
+                    <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+                    {stats.exam_label}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {stats.per_class.length} class{stats.per_class.length !== 1 ? "es" : ""}
+                  </span>
+                  <span className="text-border" aria-hidden="true">|</span>
+                  <span className="font-mono tabular-nums">
+                    {stats.total_students.toLocaleString("en-IN")} students
+                  </span>
+                  {role && (
+                    <>
+                      <span className="text-border" aria-hidden="true">|</span>
+                      <Badge variant="outline" className="text-[11px] font-medium px-2 py-0 h-5">
+                        {role.replace("_", " ")}
+                      </Badge>
+                    </>
+                  )}
+                  {user?.email && (
+                    <>
+                      <span className="text-border hidden sm:inline" aria-hidden="true">|</span>
+                      <span className="hidden sm:inline truncate max-w-[240px]">{user.email}</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button size="sm" asChild className="transition-colors duration-200">
+                <Link href="/attendance/tracker" className="inline-flex items-center gap-1.5">
+                  <Armchair className="h-3.5 w-3.5 shrink-0" />
+                  <span>Seating Plan</span>
+                </Link>
+              </Button>
+              <Button size="sm" variant="outline" asChild className="transition-colors duration-200">
+                <Link href="/duties" className="inline-flex items-center gap-1.5">
+                  <Users className="h-3.5 w-3.5 shrink-0" />
+                  <span>Duty Scheduler</span>
+                </Link>
+              </Button>
+              <Button size="sm" variant="outline" asChild className="transition-colors duration-200">
+                <Link href="/attendance/upload" className="inline-flex items-center gap-1.5">
+                  <Upload className="h-3.5 w-3.5 shrink-0" />
+                  <span>Upload Data</span>
+                </Link>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleResetData}
+                disabled={resetting}
+                className="gap-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors duration-200"
+                title="Reset legacy data to clean CI-1, CI-2, CY state"
+              >
+                {resetting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                <span>Clean Slate</span>
+              </Button>
+            </div>
+          </header>
+        </RevealItem>
+
+        {/* ── Error State ──────────────────────────────────────────────────── */}
+        {(error || errorMessage) && !stats && (
+          <RevealItem delay={0.04}>
+            <Card className="border border-destructive/30 bg-card ring-0">
+              <CardContent className="p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="h-9 w-9 rounded-lg bg-destructive/10 text-destructive flex items-center justify-center shrink-0">
+                    <ServerOff className="h-4 w-4" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="font-medium text-sm text-foreground">Dashboard statistics could not be loaded</p>
+                    <p className="text-xs text-muted-foreground max-w-xl leading-relaxed">
+                      {errorMessage || "The backend API did not respond. Check that the server is running and retry."}
+                    </p>
+                  </div>
+                </div>
+                <Button size="sm" variant="outline" onClick={loadStats} className="shrink-0 gap-1.5 transition-colors duration-200">
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry connection
+                </Button>
               </CardContent>
             </Card>
+          </RevealItem>
+        )}
 
-            {/* Timetable Periods */}
-            <Card className="border-border/70 shadow-sm bg-card/70 hover:shadow-md transition-all duration-200">
-              <CardHeader className="pb-2 pt-4 px-5">
-                <div className="flex items-center justify-between">
-                  <CardTitle className="text-sm font-semibold flex items-center gap-2">
-                    <CalendarDays className="h-4 w-4 text-primary" />
-                    Timetable Entries
-                  </CardTitle>
-                  <Button variant="ghost" size="sm" asChild className="text-xs gap-1 h-7 px-2">
-                    <Link href="/timetable">
-                      View <ArrowUpRight className="h-3 w-3" />
-                    </Link>
-                  </Button>
-                </div>
-                <CardDescription className="text-xs">Faculty schedule records loaded</CardDescription>
-              </CardHeader>
-              <CardContent className="px-5 pb-4">
-                <div className="text-3xl font-extrabold font-mono tabular-nums text-foreground mt-1">
-                  {stats.timetable.periods.toLocaleString("en-IN")}
-                </div>
-                <div className="text-xs text-muted-foreground mt-1">
-                  {stats.timetable.classes.length > 0
-                    ? `Classes: ${stats.timetable.classes.slice(0, 3).join(", ")}${stats.timetable.classes.length > 3 ? " +" + (stats.timetable.classes.length - 3) + " more" : ""}`
-                    : "No timetable loaded yet"}
-                </div>
-              </CardContent>
-            </Card>
+        {/* ── Loading Skeleton ─────────────────────────────────────────────── */}
+        {loading && !stats && !error && !errorMessage && (
+          <div className="space-y-6" aria-busy="true" aria-label="Loading dashboard">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {[0, 1, 2, 3].map((i) => (
+                <Card key={i} className="border border-border bg-card ring-0">
+                  <CardContent className="p-5 space-y-3 animate-pulse">
+                    <div className="flex items-center justify-between">
+                      <div className="h-3.5 w-24 rounded bg-muted" />
+                      <div className="h-4 w-4 rounded bg-muted" />
+                    </div>
+                    <div className="h-8 w-20 rounded bg-muted" />
+                    <div className="h-1.5 w-full rounded-full bg-muted/70" />
+                    <div className="h-3 w-32 rounded bg-muted/60" />
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+            <div className="grid gap-4 lg:grid-cols-12">
+              <Card className="lg:col-span-5 border border-border bg-card ring-0">
+                <CardContent className="p-5 h-44 animate-pulse flex items-center gap-6">
+                  <div className="h-28 w-28 rounded-full bg-muted shrink-0" />
+                  <div className="flex-1 space-y-3">
+                    <div className="h-3 w-3/4 rounded bg-muted" />
+                    <div className="h-3 w-2/3 rounded bg-muted" />
+                    <div className="h-3 w-1/2 rounded bg-muted" />
+                  </div>
+                </CardContent>
+              </Card>
+              <Card className="lg:col-span-4 border border-border bg-card ring-0">
+                <CardContent className="p-5 h-44 animate-pulse space-y-4">
+                  <div className="h-3.5 w-32 rounded bg-muted" />
+                  <div className="h-8 w-24 rounded bg-muted" />
+                  <div className="h-2 w-full rounded-full bg-muted" />
+                </CardContent>
+              </Card>
+              <Card className="lg:col-span-3 border border-border bg-card ring-0">
+                <CardContent className="p-5 h-44 animate-pulse space-y-3">
+                  <div className="h-3.5 w-24 rounded bg-muted" />
+                  <div className="h-8 w-16 rounded bg-muted" />
+                  <div className="h-3 w-full rounded bg-muted/60" />
+                  <div className="h-3 w-2/3 rounded bg-muted/60" />
+                </CardContent>
+              </Card>
+            </div>
+          </div>
+        )}
 
-            {/* VT Follow-up Quicklink */}
-            <Card className="border-border/70 shadow-sm bg-card/70 hover:shadow-md transition-all duration-200">
-              <CardHeader className="pb-2 pt-4 px-5">
-                <div className="flex items-center justify-between">
-                  <CardTitle className="text-sm font-semibold flex items-center gap-2">
-                    <ClipboardList className="h-4 w-4 text-primary" />
-                    Quick Actions
-                  </CardTitle>
-                </div>
-                <CardDescription className="text-xs">Frequently used operations</CardDescription>
-              </CardHeader>
-              <CardContent className="px-5 pb-4 space-y-2">
-                {[
-                  { href: "/eligibility", label: "Check Eligibility", icon: CheckCircle2 },
-                  { href: "/follow-up", label: "VT Follow-up Status", icon: ClipboardList },
-                  { href: "/mst-rollcall", label: "MST Roll Call", icon: ShieldCheck },
-                  { href: "/settings", label: "Portal Settings", icon: AlertTriangle },
-                ].map(({ href, label, icon: Icon }) => (
-                  <Link
-                    key={href}
-                    href={href}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium hover:bg-accent hover:text-accent-foreground transition-colors border border-border/50"
+        {/* ── Live Dashboard Content ───────────────────────────────────────── */}
+        {stats && (
+          <>
+            {/* Transient revalidation error when stale stats are still visible */}
+            {(error || errorMessage) && (
+              <RevealItem delay={0.02}>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-300">
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>Showing last loaded data. Refresh failed: {errorMessage || "Backend unreachable"}.</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={loadStats}
+                    className="font-medium underline underline-offset-2 hover:opacity-80 transition-opacity duration-150"
                   >
-                    <span className="flex items-center gap-2">
-                      <Icon className="h-3.5 w-3.5 text-primary" />
-                      {label}
-                    </span>
-                    <ArrowUpRight className="h-3 w-3 text-muted-foreground" />
-                  </Link>
-                ))}
-              </CardContent>
-            </Card>
-          </div>
-
-          {/* ── Class Breakdown + Activity ────────────────────────────────────── */}
-          <div className="grid gap-6 lg:grid-cols-7">
-            {/* Class Breakdown Table */}
-            <Card className="lg:col-span-4 border-border/70 shadow-sm overflow-hidden hover:shadow-md transition-shadow">
-              <CardHeader className="py-4 px-5 bg-muted/20 border-b border-border/50">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <CardTitle className="text-sm font-semibold">Class Eligibility Breakdown</CardTitle>
-                    <CardDescription className="text-xs mt-0.5">
-                      Live attendance metrics for {stats.exam_label}
-                    </CardDescription>
-                  </div>
-                  <Button variant="ghost" size="sm" asChild className="text-xs gap-1 h-8">
-                    <Link href="/eligibility">
-                      View All <ArrowUpRight className="h-3.5 w-3.5" />
-                    </Link>
-                  </Button>
+                    Retry
+                  </button>
                 </div>
-              </CardHeader>
-              <CardContent className="p-0">
-                {stats.per_class.length === 0 ? (
-                  <div className="py-12 text-center space-y-2">
-                    <Upload className="h-8 w-8 text-muted-foreground/40 mx-auto" />
-                    <p className="text-xs text-muted-foreground">
-                      No class data. Upload attendance sheets to populate this table.
-                    </p>
-                    <Button size="sm" variant="outline" asChild className="text-xs mt-1">
-                      <Link href="/attendance/upload">Upload Now</Link>
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead className="bg-muted/30 border-b">
-                        <tr className="text-muted-foreground text-left">
-                          <th className="py-2.5 px-4 font-semibold">Class</th>
-                          <th className="py-2.5 px-4 font-semibold text-right">Students</th>
-                          <th className="py-2.5 px-4 font-semibold text-right text-emerald-600 dark:text-emerald-400">Eligible</th>
-                          <th className="py-2.5 px-4 font-semibold text-right text-amber-600 dark:text-amber-400">Borderline</th>
-                          <th className="py-2.5 px-4 font-semibold text-right text-rose-600 dark:text-rose-400">Ineligible</th>
-                          <th className="py-2.5 px-4 font-semibold text-right">Coverage</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border/40 font-mono tabular-nums">
-                        {stats.per_class.map((row) => {
-                          const pct = row.students > 0 ? Math.round((row.eligible / row.students) * 100) : 0
-                          return (
-                            <tr key={row.class} className="hover:bg-muted/10 transition-colors">
-                              <td className="py-2.5 px-4 font-sans font-semibold text-foreground">{row.class}</td>
-                              <td className="py-2.5 px-4 text-right">{row.students}</td>
-                              <td className="py-2.5 px-4 text-right text-emerald-600 dark:text-emerald-400 font-bold">{row.eligible}</td>
-                              <td className="py-2.5 px-4 text-right text-amber-600 dark:text-amber-400 font-semibold">{row.borderline}</td>
-                              <td className="py-2.5 px-4 text-right text-rose-600 dark:text-rose-400">{row.ineligible}</td>
-                              <td className="py-2.5 px-4 text-right">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  <div className="w-16 h-1.5 rounded-full bg-muted overflow-hidden">
-                                    <div
-                                      className={`h-full rounded-full ${pct >= 75 ? "bg-emerald-500" : pct >= 50 ? "bg-amber-500" : "bg-rose-500"}`}
-                                      style={{ width: `${pct}%` }}
-                                    />
-                                  </div>
-                                  <span className="text-[10px] text-muted-foreground w-7 text-right">{pct}%</span>
-                                </div>
-                              </td>
-                            </tr>
-                          )
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
+              </RevealItem>
+            )}
 
-            {/* Recent Activity */}
-            <Card className="lg:col-span-3 border-border/70 shadow-sm overflow-hidden hover:shadow-md transition-shadow">
-              <CardHeader className="py-4 px-5 bg-muted/20 border-b border-border/50">
-                <CardTitle className="text-sm font-semibold flex items-center gap-2">
-                  <Activity className="h-4 w-4 text-primary" />
-                  Operations Audit Log
-                </CardTitle>
-                <CardDescription className="text-xs">
-                  Recent imports, overrides & schedule changes
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="p-4">
-                {stats.recent_activity.length === 0 ? (
-                  <div className="py-10 text-center space-y-1">
-                    <Activity className="h-8 w-8 text-muted-foreground/30 mx-auto" />
-                    <p className="text-xs text-muted-foreground">No audit events recorded yet.</p>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {stats.recent_activity.map((a, i) => (
-                      <div
-                        key={i}
-                        className="flex items-start gap-3 p-2.5 rounded-lg border border-border/40 bg-background/50 hover:bg-background transition-colors text-xs"
-                      >
-                        <div className={`h-7 w-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-                          a.kind === "upload" ? "bg-primary/10" : a.kind === "override" ? "bg-amber-500/10" : "bg-muted"
-                        }`}>
-                          {a.kind === "upload" ? (
-                            <Upload className="h-3.5 w-3.5 text-primary" />
-                          ) : a.kind === "override" ? (
-                            <PenLine className="h-3.5 w-3.5 text-amber-600" />
+            {/* ── Hero KPI Row (Single focused row) ──────────────────────────── */}
+            <section aria-label="Key examination metrics" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <KpiCard
+                label="Total students"
+                value={stats.total_students}
+                sub={`${stats.per_class.length} enrolled class${stats.per_class.length !== 1 ? "es" : ""}`}
+                icon={Users}
+                dotClass="bg-foreground/40"
+                delay={0.04}
+              />
+              <KpiCard
+                label="Eligible for exam"
+                value={stats.eligible}
+                sub={`${stats.eligible_pct}% rate · ${stats.overrides} override${stats.overrides !== 1 ? "s" : ""}`}
+                icon={CheckCircle2}
+                dotClass="bg-emerald-600 dark:bg-emerald-400"
+                barPct={stats.eligible_pct}
+                barColorClass="bg-emerald-600 dark:bg-emerald-400"
+                delay={0.08}
+              />
+              <KpiCard
+                label="Borderline attendance"
+                value={stats.borderline}
+                sub="45–49.9% band requiring review"
+                icon={Clock}
+                dotClass="bg-amber-500 dark:bg-amber-400"
+                barPct={borderlineShare}
+                barColorClass="bg-amber-500 dark:bg-amber-400"
+                delay={0.12}
+              />
+              <KpiCard
+                label="Not eligible"
+                value={stats.ineligible}
+                sub="Below 45% attendance threshold"
+                icon={BadgeAlert}
+                dotClass="bg-rose-600 dark:bg-rose-400"
+                barPct={ineligibleShare}
+                barColorClass="bg-rose-600 dark:bg-rose-400"
+                delay={0.16}
+              />
+            </section>
+
+            {/* ── Role-Specific Operational Context ──────────────────────────── */}
+            {role === "SUPER_ADMIN" && (
+              <RevealItem delay={0.18}>
+                <section aria-label="System administration status" className="grid gap-4 sm:grid-cols-3">
+                  <Card className="border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                    <CardContent className="p-4 flex items-center gap-3.5">
+                      <div className="h-9 w-9 rounded-lg bg-muted flex items-center justify-center shrink-0">
+                        <Server className="h-4 w-4 text-foreground/80" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs text-muted-foreground">AI and system services</p>
+                        <p className="text-sm font-medium text-foreground flex items-center gap-1.5 mt-0.5">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 rounded-full shrink-0",
+                              aiHealth?.ready
+                                ? "bg-emerald-600 dark:bg-emerald-400"
+                                : aiHealth
+                                ? "bg-amber-500 dark:bg-amber-400"
+                                : "bg-muted-foreground/50"
+                            )}
+                            aria-hidden="true"
+                          />
+                          {aiHealth?.ready ? "Operational" : aiHealth ? "AI unconfigured" : "Checking"}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground truncate mt-0.5">
+                          {aiHealth?.active_provider ? (
+                            <>Provider: <span className="font-mono">{aiHealth.active_provider}</span></>
                           ) : (
-                            <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
+                            "No AI provider active"
                           )}
+                        </p>
+                      </div>
+                    </CardContent>
+                  </Card>
+
+                  <Card className="border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                    <CardContent className="p-4 flex items-center gap-3.5">
+                      <div className="h-9 w-9 rounded-lg bg-muted flex items-center justify-center shrink-0">
+                        <UserCheck className="h-4 w-4 text-foreground/80" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs text-muted-foreground">Security and RBAC</p>
+                        <p className="text-sm font-medium text-foreground flex items-center gap-1.5 mt-0.5">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400 shrink-0" aria-hidden="true" />
+                          Server-enforced
+                        </p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          <span className="font-mono">6</span> roles mapped
+                        </p>
+                      </div>
+                    </CardContent>
+                  </Card>
+
+                  <Card className="border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                    <CardContent className="p-4 flex items-center gap-3.5">
+                      <div className="h-9 w-9 rounded-lg bg-muted flex items-center justify-center shrink-0">
+                        <Shield className="h-4 w-4 text-foreground/80" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs text-muted-foreground">Data environment</p>
+                        <p className="text-sm font-medium text-foreground mt-0.5 truncate">
+                          {sysHealth?.database_dialect === "postgresql"
+                            ? "PostgreSQL connected"
+                            : sysHealth?.database_dialect === "sqlite"
+                            ? "SQLite connected"
+                            : "Backend connected"}
+                        </p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          Mode: <span className="font-mono">{sysHealth?.environment || "unknown"}</span>
+                        </p>
+                      </div>
+                    </CardContent>
+                  </Card>
+                </section>
+              </RevealItem>
+            )}
+
+            {role === "EXAM_COORDINATOR" && followUpStats && (
+              <RevealItem delay={0.18}>
+                <section aria-label="Coordinator action items" className="grid gap-4 sm:grid-cols-2">
+                  <Card className="border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                    <CardContent className="p-4 flex items-start justify-between gap-4">
+                      <div className="flex items-start gap-3">
+                        <div className="h-8 w-8 rounded-lg bg-amber-500/12 text-amber-800 dark:text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+                          <AlertTriangle className="h-4 w-4" />
                         </div>
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <p className="font-semibold text-foreground truncate">{a.title}</p>
-                          <p className="text-[11px] text-muted-foreground truncate">{a.detail}</p>
+                        <div className="space-y-0.5">
+                          <p className="text-sm font-medium text-foreground">Follow-up and VT actions</p>
+                          <p className="text-xs text-muted-foreground leading-relaxed">
+                            <span className="font-mono tabular-nums font-medium text-foreground">
+                              {followUpStats.by_final_status?.action_required || 0}
+                            </span>{" "}
+                            student{(followUpStats.by_final_status?.action_required || 0) !== 1 ? "s" : ""} missed both MST examinations and need institutional follow-up.
+                          </p>
                         </div>
-                        <span className="text-[10px] text-muted-foreground shrink-0 font-mono pt-0.5">
-                          {timeAgo(a.at)}
+                      </div>
+                      <Link
+                        href="/follow-up"
+                        className={cn(buttonVariants({ variant: "outline", size: "sm" }), "shrink-0 h-8 text-xs")}
+                      >
+                        Review list
+                      </Link>
+                    </CardContent>
+                  </Card>
+
+                  <Card className="border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                    <CardContent className="p-4 flex items-start justify-between gap-4">
+                      <div className="flex items-start gap-3">
+                        <div className="h-8 w-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0 mt-0.5">
+                          <Users className="h-4 w-4" />
+                        </div>
+                        <div className="space-y-0.5">
+                          <p className="text-sm font-medium text-foreground">Invigilation duty readiness</p>
+                          <p className="text-xs text-muted-foreground leading-relaxed">
+                            <span className="font-mono tabular-nums font-medium text-foreground">{exams.length}</span>{" "}
+                            active exam{exams.length !== 1 ? "s" : ""} configured with automatic teaching-timetable conflict checks.
+                          </p>
+                        </div>
+                      </div>
+                      <Link
+                        href="/duties"
+                        className={cn(buttonVariants({ variant: "outline", size: "sm" }), "shrink-0 h-8 text-xs")}
+                      >
+                        Open scheduler
+                      </Link>
+                    </CardContent>
+                  </Card>
+                </section>
+              </RevealItem>
+            )}
+
+            {role === "FACULTY" && (
+              <RevealItem delay={0.18}>
+                <section aria-label="Faculty schedule" className="grid gap-4 md:grid-cols-2">
+                  <Card className="border border-border bg-card ring-0">
+                    <CardHeader className="p-5 pb-3 border-b border-border/60">
+                      <div className="flex items-center justify-between gap-2">
+                        <CardTitle className="font-display text-sm font-semibold flex items-center gap-2 text-foreground">
+                          <Calendar className="h-4 w-4 text-primary" />
+                          My assigned invigilation duties
+                        </CardTitle>
+                        <span className="text-xs font-mono tabular-nums bg-muted text-muted-foreground px-2 py-0.5 rounded-md">
+                          {myDuties.length}
                         </span>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          </div>
-        </>
-      )}
-    </div>
+                      <CardDescription className="text-xs mt-1">
+                        Upcoming examination rooms assigned to your profile.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="p-5">
+                      {facultyId == null ? (
+                        <div className="flex flex-col items-center justify-center text-center py-6 px-4 rounded-lg border border-dashed border-border gap-2">
+                          <p className="text-xs font-medium text-foreground">Faculty profile not linked</p>
+                          <p className="text-xs text-muted-foreground max-w-xs">
+                            Ask an administrator to link your account to a faculty record so your duties appear here.
+                          </p>
+                        </div>
+                      ) : myDuties.length === 0 ? (
+                        <div className="flex flex-col items-center justify-center text-center py-6 px-4 rounded-lg border border-dashed border-border gap-2.5">
+                          <p className="text-xs font-medium text-foreground">No duties assigned yet</p>
+                          <p className="text-xs text-muted-foreground max-w-xs">
+                            Your upcoming rooms will appear here once the coordinator publishes the duty roster.
+                          </p>
+                          <Link
+                            href="/duties"
+                            className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-0.5")}
+                          >
+                            View duty roster
+                          </Link>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {myDuties.map((duty) => (
+                            <div
+                              key={duty.id}
+                              className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border/80 bg-background/50 hover:bg-muted/40 transition-colors duration-150"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="font-medium text-sm text-foreground truncate">
+                                  {duty.exam_label || "MST Exam"} <span className="text-muted-foreground font-normal">in</span>{" "}
+                                  <span className="font-mono">Room {duty.room_number}</span>
+                                </p>
+                                <p className="text-xs text-muted-foreground font-mono tabular-nums">
+                                  {duty.exam_date || "Date pending"}
+                                  {duty.time_slot ? ` ${duty.time_slot}` : ""}
+                                </p>
+                              </div>
+                              <span className="inline-flex items-center rounded-md bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 text-xs font-medium shrink-0">
+                                {duty.status}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  <Card className="border border-border bg-card ring-0">
+                    <CardHeader className="p-5 pb-3 border-b border-border/60">
+                      <div className="flex items-center justify-between gap-2">
+                        <CardTitle className="font-display text-sm font-semibold flex items-center gap-2 text-foreground">
+                          <BookOpen className="h-4 w-4 text-primary" />
+                          My teaching commitments
+                        </CardTitle>
+                        <Link
+                          href="/timetable"
+                          className="text-xs font-medium text-primary hover:underline inline-flex items-center gap-1"
+                        >
+                          Full timetable
+                          <ArrowUpRight className="h-3 w-3" />
+                        </Link>
+                      </div>
+                      <CardDescription className="text-xs mt-1">
+                        Active periods checked automatically to prevent duty clashes.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="p-5">
+                      {myTimetable.length === 0 ? (
+                        <div className="flex flex-col items-center justify-center text-center py-6 px-4 rounded-lg border border-dashed border-border gap-2.5">
+                          <p className="text-xs font-medium text-foreground">No teaching slots indexed</p>
+                          <p className="text-xs text-muted-foreground max-w-xs">
+                            No periods match your profile in the active timetable version.
+                          </p>
+                          <Link
+                            href="/timetable"
+                            className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-0.5")}
+                          >
+                            Open timetable
+                          </Link>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {myTimetable.slice(0, 4).map((slot) => (
+                            <div
+                              key={slot.id}
+                              className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border/80 bg-background/50 hover:bg-muted/40 transition-colors duration-150"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="font-medium text-xs text-foreground truncate">
+                                  {slot.subject_code && (
+                                    <span className="font-mono text-muted-foreground mr-1.5">{slot.subject_code}</span>
+                                  )}
+                                  {slot.subject_name || "Lecture"}
+                                </p>
+                                <p className="text-[11px] text-muted-foreground font-mono tabular-nums">
+                                  {slot.day_of_week} {slot.period_start}–{slot.period_end}
+                                  {slot.room ? ` · Rm ${slot.room}` : ""}
+                                </p>
+                              </div>
+                              <span className="text-[11px] bg-muted text-muted-foreground px-2 py-0.5 rounded-md font-medium shrink-0">
+                                Teaching
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                </section>
+              </RevealItem>
+            )}
+
+            {/* ── Operational Visuals Row (12-col: 5 + 4 + 3) ────────────────── */}
+            <section aria-label="Eligibility and duty coverage" className="grid gap-4 lg:grid-cols-12">
+              {/* Eligibility Distribution Donut */}
+              <RevealItem delay={0.2} className="lg:col-span-5">
+                <Card className="h-full border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                  <CardHeader className="p-5 pb-3 flex flex-row items-start justify-between gap-2 space-y-0">
+                    <div>
+                      <CardTitle className="font-display text-sm font-semibold text-foreground">
+                        Eligibility distribution
+                      </CardTitle>
+                      <CardDescription className="text-xs mt-0.5">
+                        Status share across {stats.exam_label}
+                      </CardDescription>
+                    </div>
+                    <Button variant="ghost" size="sm" asChild className="h-7 px-2 text-xs gap-1 shrink-0">
+                      <Link href="/eligibility">
+                        Details <ArrowUpRight className="h-3 w-3" />
+                      </Link>
+                    </Button>
+                  </CardHeader>
+                  <CardContent className="p-5 pt-2">
+                    {totalStudents === 0 ? (
+                      <div className="flex flex-col items-center justify-center text-center py-6 px-3 rounded-lg border border-dashed border-border gap-2">
+                        <p className="text-xs font-medium text-foreground">No attendance data yet</p>
+                        <p className="text-xs text-muted-foreground max-w-xs">
+                          Upload an attendance workbook to calculate eligibility rates.
+                        </p>
+                        <Link
+                          href="/attendance/upload"
+                          className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-1")}
+                        >
+                          Upload attendance
+                        </Link>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col sm:flex-row items-center gap-6">
+                        <DonutRing
+                          size={132}
+                          strokeWidth={13}
+                          centerValue={<AnimatedNumber value={stats.eligible_pct} decimals={1} suffix="%" className="text-xl" />}
+                          centerLabel="eligible"
+                          segments={[
+                            { label: "Eligible", value: stats.eligible, colorClass: "stroke-emerald-600 dark:stroke-emerald-400" },
+                            { label: "Borderline", value: stats.borderline, colorClass: "stroke-amber-500 dark:stroke-amber-400" },
+                            { label: "Not eligible", value: stats.ineligible, colorClass: "stroke-rose-600 dark:stroke-rose-400" },
+                            { label: "Pending", value: unassessedCount, colorClass: "stroke-muted-foreground/30" },
+                          ]}
+                        />
+                        <div className="flex-1 w-full space-y-2.5">
+                          {[
+                            {
+                              label: "Eligible",
+                              count: stats.eligible,
+                              pct: eligibleShare,
+                              dot: "bg-emerald-600 dark:bg-emerald-400",
+                              text: "text-emerald-700 dark:text-emerald-400",
+                            },
+                            {
+                              label: "Borderline",
+                              count: stats.borderline,
+                              pct: borderlineShare,
+                              dot: "bg-amber-500 dark:bg-amber-400",
+                              text: "text-amber-800 dark:text-amber-400",
+                            },
+                            {
+                              label: "Not eligible",
+                              count: stats.ineligible,
+                              pct: ineligibleShare,
+                              dot: "bg-rose-600 dark:bg-rose-400",
+                              text: "text-rose-700 dark:text-rose-400",
+                            },
+                            ...(unassessedCount > 0
+                              ? [
+                                  {
+                                    label: "Unassessed",
+                                    count: unassessedCount,
+                                    pct: Math.round((unassessedCount / totalStudents) * 100),
+                                    dot: "bg-muted-foreground/40",
+                                    text: "text-muted-foreground",
+                                  },
+                                ]
+                              : []),
+                          ].map((item) => (
+                            <div key={item.label} className="flex items-center justify-between gap-2 text-xs">
+                              <span className="flex items-center gap-2 text-foreground/90">
+                                <span className={cn("h-2 w-2 rounded-full shrink-0", item.dot)} aria-hidden="true" />
+                                {item.label}
+                              </span>
+                              <span className="flex items-center gap-3 font-mono tabular-nums">
+                                <span className={cn("font-semibold", item.text)}>
+                                  {item.count.toLocaleString("en-IN")}
+                                </span>
+                                <span className="text-muted-foreground w-8 text-right">{item.pct}%</span>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </RevealItem>
+
+              {/* Active Duty Coverage Ring */}
+              <RevealItem delay={0.24} className="lg:col-span-4">
+                <Card className="h-full border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20">
+                  <CardHeader className="p-5 pb-3 flex flex-row items-start justify-between gap-2 space-y-0">
+                    <div>
+                      <CardTitle className="font-display text-sm font-semibold text-foreground">
+                        Active duty coverage
+                      </CardTitle>
+                      <CardDescription className="text-xs mt-0.5">
+                        {stats.exam_label} invigilation slots
+                      </CardDescription>
+                    </div>
+                    <Button variant="ghost" size="sm" asChild className="h-7 px-2 text-xs gap-1 shrink-0">
+                      <Link href="/duties">
+                        Manage <ArrowUpRight className="h-3 w-3" />
+                      </Link>
+                    </Button>
+                  </CardHeader>
+                  <CardContent className="p-5 pt-2">
+                    {dutyTotal === 0 ? (
+                      <div className="flex flex-col items-center justify-center text-center py-6 px-3 rounded-lg border border-dashed border-border gap-2">
+                        <p className="text-xs font-medium text-foreground">No duty slots scheduled</p>
+                        <p className="text-xs text-muted-foreground max-w-xs">
+                          Generate room duties against the active exam schedule.
+                        </p>
+                        <Link
+                          href="/duties"
+                          className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-1")}
+                        >
+                          Open Duty Scheduler
+                        </Link>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-4">
+                        <div className="flex items-center gap-4">
+                          <DonutRing
+                            size={96}
+                            strokeWidth={10}
+                            centerValue={<AnimatedNumber value={dutyPct} suffix="%" className="text-lg" />}
+                            centerLabel="filled"
+                            segments={[
+                              { label: "Assigned", value: dutyAssigned, colorClass: dutyRingColor },
+                            ]}
+                          />
+                          <div className="space-y-2 min-w-0 flex-1">
+                            <div>
+                              <div className="font-mono tabular-nums text-2xl font-semibold text-foreground leading-none">
+                                <AnimatedNumber value={dutyAssigned} />
+                                <span className="text-base font-normal text-muted-foreground">/{dutyTotal}</span>
+                              </div>
+                              <p className="text-xs text-muted-foreground mt-1">slots assigned</p>
+                            </div>
+                            <span
+                              className={cn(
+                                "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium border",
+                                dutyUnfilled === 0
+                                  ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20"
+                                  : "bg-amber-500/10 text-amber-800 dark:text-amber-400 border-amber-500/25"
+                              )}
+                            >
+                              {dutyUnfilled === 0 ? "Fully covered" : `${dutyUnfilled} unfilled`}
+                            </span>
+                          </div>
+                        </div>
+                        <MeterBar pct={dutyPct} colorClass={dutyBarColor} />
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </RevealItem>
+
+              {/* Timetable & Quick Actions */}
+              <RevealItem delay={0.28} className="lg:col-span-3">
+                <Card className="h-full border border-border bg-card ring-0 transition-colors duration-200 hover:border-foreground/20 flex flex-col">
+                  <CardHeader className="p-5 pb-3 flex flex-row items-start justify-between gap-2 space-y-0">
+                    <div>
+                      <CardTitle className="font-display text-sm font-semibold text-foreground flex items-center gap-1.5">
+                        <CalendarDays className="h-3.5 w-3.5 text-primary" />
+                        Timetable
+                      </CardTitle>
+                      <CardDescription className="text-xs mt-0.5">Indexed schedule periods</CardDescription>
+                    </div>
+                    <Link
+                      href="/timetable"
+                      className="text-xs font-medium text-muted-foreground hover:text-foreground transition-colors duration-150 inline-flex items-center gap-0.5"
+                    >
+                      View <ArrowUpRight className="h-3 w-3" />
+                    </Link>
+                  </CardHeader>
+                  <CardContent className="p-5 pt-0 flex-1 flex flex-col justify-between gap-4">
+                    <div>
+                      <AnimatedNumber
+                        value={stats.timetable.periods}
+                        className="text-2xl font-semibold text-foreground leading-none"
+                      />
+                      <p className="text-xs text-muted-foreground mt-1.5 leading-snug">
+                        {stats.timetable.classes.length > 0
+                          ? `${stats.timetable.classes.slice(0, 3).join(", ")}${stats.timetable.classes.length > 3 ? ` +${stats.timetable.classes.length - 3} more` : ""}`
+                          : "No timetable uploaded yet"}
+                      </p>
+                    </div>
+
+                    <div className="border-t border-border/70 pt-3 space-y-1">
+                      {[
+                        { href: "/eligibility", label: "Eligibility audit", icon: CheckCircle2 },
+                        { href: "/follow-up", label: "VT follow-up", icon: ClipboardList },
+                        { href: "/mst-rollcall", label: "MST roll call", icon: ShieldCheck },
+                        { href: "/settings", label: "Portal settings", icon: Settings },
+                      ].map(({ href, label, icon: Icon }) => (
+                        <Link
+                          key={href}
+                          href={href}
+                          className="group flex items-center justify-between gap-2 px-2 py-1.5 -mx-2 rounded-md text-xs font-medium text-foreground/85 hover:bg-muted hover:text-foreground transition-colors duration-150"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Icon className="h-3.5 w-3.5 text-muted-foreground group-hover:text-primary transition-colors duration-150" />
+                            {label}
+                          </span>
+                          <ArrowUpRight className="h-3 w-3 text-muted-foreground/60 group-hover:text-foreground transition-colors duration-150" />
+                        </Link>
+                      ))}
+                    </div>
+                  </CardContent>
+                </Card>
+              </RevealItem>
+            </section>
+
+            {/* ── Detail Row: Class Breakdown + Recent Activity ──────────────── */}
+            <section aria-label="Class breakdown and activity" className="grid gap-4 lg:grid-cols-12">
+              <RevealItem delay={0.3} className="lg:col-span-7">
+                <Card className="h-full border border-border bg-card ring-0 overflow-hidden">
+                  <CardHeader className="p-5 pb-3.5 flex flex-row items-center justify-between gap-2 space-y-0 border-b border-border/60">
+                    <div>
+                      <CardTitle className="font-display text-sm font-semibold text-foreground">
+                        Class eligibility breakdown
+                      </CardTitle>
+                      <CardDescription className="text-xs mt-0.5">
+                        Attendance standing by class for {stats.exam_label}
+                      </CardDescription>
+                    </div>
+                    <Button variant="ghost" size="sm" asChild className="h-7 px-2 text-xs gap-1 shrink-0">
+                      <Link href="/eligibility">
+                        View all <ArrowUpRight className="h-3 w-3" />
+                      </Link>
+                    </Button>
+                  </CardHeader>
+                  <CardContent className="p-0">
+                    {stats.per_class.length === 0 ? (
+                      <div className="py-12 px-5 text-center flex flex-col items-center gap-2.5">
+                        <div className="h-10 w-10 rounded-lg bg-muted flex items-center justify-center">
+                          <Upload className="h-4 w-4 text-muted-foreground" />
+                        </div>
+                        <p className="text-sm font-medium text-foreground">No class records available</p>
+                        <p className="text-xs text-muted-foreground max-w-sm">
+                          Upload an attendance workbook to populate class-by-class eligibility metrics.
+                        </p>
+                        <Button size="sm" variant="outline" asChild className="h-8 text-xs mt-1">
+                          <Link href="/attendance/upload">Upload attendance</Link>
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead className="bg-muted/40 border-b border-border/60">
+                            <tr className="text-muted-foreground text-left">
+                              <th className="py-2.5 px-5 font-medium">Class</th>
+                              <th className="py-2.5 px-3 font-medium text-right">Students</th>
+                              <th className="py-2.5 px-3 font-medium text-right">Eligible</th>
+                              <th className="py-2.5 px-3 font-medium text-right">Borderline</th>
+                              <th className="py-2.5 px-3 font-medium text-right">Ineligible</th>
+                              <th className="py-2.5 px-5 font-medium text-right">Distribution</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border/50">
+                            {stats.per_class.map((row) => {
+                              const ePct = row.students > 0 ? (row.eligible / row.students) * 100 : 0
+                              const bPct = row.students > 0 ? (row.borderline / row.students) * 100 : 0
+                              const iPct = row.students > 0 ? (row.ineligible / row.students) * 100 : 0
+                              const pctRounded = Math.round(ePct)
+                              return (
+                                <tr
+                                  key={row.class}
+                                  className="hover:bg-muted/30 transition-colors duration-150"
+                                >
+                                  <td className="py-3 px-5 font-medium text-foreground whitespace-nowrap">{row.class}</td>
+                                  <td className="py-3 px-3 text-right font-mono tabular-nums text-foreground/90">
+                                    {row.students}
+                                  </td>
+                                  <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                                    {row.eligible}
+                                  </td>
+                                  <td className="py-3 px-3 text-right font-mono tabular-nums font-medium text-amber-800 dark:text-amber-400">
+                                    {row.borderline}
+                                  </td>
+                                  <td className="py-3 px-3 text-right font-mono tabular-nums text-rose-700 dark:text-rose-400">
+                                    {row.ineligible}
+                                  </td>
+                                  <td className="py-3 px-5 text-right">
+                                    <div className="flex items-center justify-end gap-2">
+                                      <div
+                                        className="w-24 h-1.5 rounded-full bg-muted overflow-hidden flex"
+                                        title={`Eligible ${pctRounded}% · Borderline ${Math.round(bPct)}% · Ineligible ${Math.round(iPct)}%`}
+                                      >
+                                        {ePct > 0 && (
+                                          <div
+                                            className="h-full bg-emerald-600 dark:bg-emerald-400"
+                                            style={{ width: `${ePct}%` }}
+                                          />
+                                        )}
+                                        {bPct > 0 && (
+                                          <div
+                                            className="h-full bg-amber-500 dark:bg-amber-400"
+                                            style={{ width: `${bPct}%` }}
+                                          />
+                                        )}
+                                        {iPct > 0 && (
+                                          <div
+                                            className="h-full bg-rose-600 dark:bg-rose-400"
+                                            style={{ width: `${iPct}%` }}
+                                          />
+                                        )}
+                                      </div>
+                                      <span className="font-mono tabular-nums text-[11px] text-muted-foreground w-8 text-right">
+                                        {pctRounded}%
+                                      </span>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </RevealItem>
+
+              {/* Operations Audit Log */}
+              <RevealItem delay={0.34} className="lg:col-span-5">
+                <Card className="h-full border border-border bg-card ring-0 overflow-hidden">
+                  <CardHeader className="p-5 pb-3.5 border-b border-border/60">
+                    <CardTitle className="font-display text-sm font-semibold text-foreground flex items-center gap-2">
+                      <Activity className="h-4 w-4 text-primary" />
+                      Recent activity
+                    </CardTitle>
+                    <CardDescription className="text-xs mt-0.5">
+                      Latest attendance imports, overrides, and schedule changes
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="p-5">
+                    {stats.recent_activity.length === 0 ? (
+                      <div className="py-10 px-4 text-center flex flex-col items-center gap-2.5">
+                        <div className="h-10 w-10 rounded-lg bg-muted flex items-center justify-center">
+                          <Activity className="h-4 w-4 text-muted-foreground" />
+                        </div>
+                        <p className="text-sm font-medium text-foreground">No activity recorded yet</p>
+                        <p className="text-xs text-muted-foreground max-w-xs">
+                          Imports, manual eligibility overrides, and duty changes will be logged here.
+                        </p>
+                        <Button size="sm" variant="outline" asChild className="h-8 text-xs mt-1">
+                          <Link href="/attendance/upload">Upload attendance</Link>
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-border/50 -my-2">
+                        {stats.recent_activity.map((a, i) => (
+                          <div
+                            key={`${a.kind}-${a.at ?? i}-${i}`}
+                            className="flex items-start gap-3 py-3 text-xs"
+                          >
+                            <div
+                              className={cn(
+                                "h-7 w-7 rounded-md flex items-center justify-center shrink-0 mt-0.5",
+                                a.kind === "upload"
+                                  ? "bg-primary/10 text-primary"
+                                  : a.kind === "override"
+                                  ? "bg-amber-500/12 text-amber-800 dark:text-amber-400"
+                                  : "bg-muted text-muted-foreground"
+                              )}
+                            >
+                              {a.kind === "upload" ? (
+                                <Upload className="h-3.5 w-3.5" />
+                              ) : a.kind === "override" ? (
+                                <PenLine className="h-3.5 w-3.5" />
+                              ) : (
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <p className="font-medium text-foreground truncate">{a.title}</p>
+                              <p className="text-[11px] text-muted-foreground truncate">{a.detail}</p>
+                            </div>
+                            <span className="text-[11px] text-muted-foreground shrink-0 font-mono tabular-nums pt-0.5">
+                              {timeAgo(a.at)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </RevealItem>
+            </section>
+          </>
+        )}
+      </div>
+    </MotionConfig>
   )
 }
