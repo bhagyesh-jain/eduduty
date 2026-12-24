@@ -58,9 +58,9 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background p-4 w-full">
-      <Card className="w-full max-w-md shadow-lg border-2">
-        <CardHeader className="space-y-1 text-center">
+    <div className="-m-4 sm:-m-6 md:-m-8 flex min-h-screen items-center justify-center bg-background p-4 w-[calc(100%+2rem)] sm:w-[calc(100%+3rem)] md:w-[calc(100%+4rem)]">
+      <Card className="w-full max-w-md border border-border shadow-xl">
+        <CardHeader className="space-y-1.5 text-center pb-2">
           <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-foreground text-background text-xl font-bold shadow">
             E
           </div>
@@ -69,7 +69,7 @@ export default function LoginPage() {
             MST Operations & Invigilation Management
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-6">
+        <CardContent className="space-y-5">
           {error && (
             <div className="flex items-center gap-2 p-3 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-md">
               <AlertCircle className="h-4 w-4 shrink-0" />

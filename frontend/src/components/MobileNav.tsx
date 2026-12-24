@@ -59,14 +59,14 @@ export function MobileNav() {
   return (
     <>
       {/* ── Mobile Header Bar (Visible on viewports < md) ──────────────────── */}
-      <header className="md:hidden sticky top-0 z-40 flex h-14 w-full items-center justify-between border-b bg-background/95 px-4 backdrop-blur supports-backdrop-filter:bg-background/60">
+      <header className="md:hidden sticky top-0 z-40 flex h-14 w-full items-center justify-between border-b bg-background/95 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/60">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground text-sm font-bold shadow-xs">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground text-sm font-bold shadow-sm">
             E
           </div>
           <div>
             <span className="font-bold tracking-tight text-sm">EduDuty</span>
-            <span className="text-xs text-muted-foreground ml-1.5 hidden xs:inline">MST Operations</span>
+            <span className="text-xs text-muted-foreground ml-1.5 hidden sm:inline">MST Operations</span>
           </div>
         </div>
 
@@ -95,7 +95,7 @@ export function MobileNav() {
         <div className="fixed inset-0 z-50 md:hidden flex" role="dialog" aria-modal="true" aria-label="Navigation Menu">
           {/* Backdrop */}
           <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-xs transition-opacity animate-in fade-in duration-200"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm transition-opacity animate-in fade-in duration-200"
             onClick={() => setIsOpen(false)}
             aria-hidden="true"
           />
@@ -103,12 +103,12 @@ export function MobileNav() {
           {/* Slide-over drawer */}
           <div
             id="mobile-navigation-drawer"
-            className="relative z-50 flex h-full w-72 max-w-[85vw] flex-col bg-sidebar border-r shadow-2xl animate-in slide-in-from-left duration-250 ease-out"
+            className="relative z-50 flex h-full w-72 max-w-[85vw] flex-col bg-sidebar border-r shadow-2xl animate-in slide-in-from-left duration-300 ease-out"
           >
             {/* Header */}
             <div className="flex items-center justify-between border-b px-4 py-3">
               <div className="flex items-center gap-2.5">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground text-sm font-bold shadow-xs">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground text-sm font-bold shadow-sm">
                   E
                 </div>
                 <div>
@@ -140,7 +140,7 @@ export function MobileNav() {
                     className={cn(
                       "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors min-h-[44px]",
                       active
-                        ? "bg-primary text-primary-foreground shadow-xs font-semibold"
+                        ? "bg-primary text-primary-foreground shadow-sm font-semibold"
                         : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                     )}
                   >
