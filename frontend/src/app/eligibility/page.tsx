@@ -53,8 +53,8 @@ type EligibilityRecord = {
   roll_number: string
   name: string
   mst_exam_id: number
-  overall_pct: number
-  lowest_subject_pct: number
+  overall_pct: number | string | null | undefined
+  lowest_subject_pct: number | string | null | undefined
   status: string
   override: boolean
   override_reason: string | null
@@ -69,12 +69,27 @@ function classifyStatus(status: string): Exclude<StatusFilter, 'all'> {
   return 'unassessed'
 }
 
-function formatPct(value: number): string {
-  if (!Number.isFinite(value)) return '0.0%'
-  return `${value.toFixed(1)}%`
+function parsePct(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
 }
 
-function getAttendanceTone(pct: number): { bar: string; text: string; dot: string } {
+function formatPct(value: number | string | null | undefined): string {
+  const num = parsePct(value)
+  if (num === null) return '—'
+  return `${num.toFixed(1)}%`
+}
+
+function getAttendanceTone(value: number | string | null | undefined): { bar: string; text: string; dot: string } {
+  const pct = parsePct(value)
+  if (pct === null) {
+    return {
+      bar: 'bg-muted-foreground/35',
+      text: 'text-muted-foreground',
+      dot: 'bg-muted-foreground/45',
+    }
+  }
   if (pct >= 50) {
     return {
       bar: 'bg-emerald-600 dark:bg-emerald-400',
@@ -832,9 +847,11 @@ export default function EligibilityPage() {
                   </TableHeader>
                   <TableBody className="divide-y divide-border/50">
                     {filteredRecords.map((record) => {
-                      const overallTone = getAttendanceTone(record.overall_pct)
-                      const lowestTone = getAttendanceTone(record.lowest_subject_pct)
-                      const isLowestRisk = record.lowest_subject_pct < 50
+                      const overallNum = parsePct(record.overall_pct)
+                      const lowestNum = parsePct(record.lowest_subject_pct)
+                      const overallTone = getAttendanceTone(overallNum)
+                      const lowestTone = getAttendanceTone(lowestNum)
+                      const isLowestRisk = lowestNum !== null && lowestNum < 50
                       return (
                         <TableRow
                           key={record.id}
@@ -861,7 +878,7 @@ export default function EligibilityPage() {
                           <TableCell className="px-3 py-3 min-w-[168px]">
                             <div className="flex items-center gap-3">
                               <div className="w-24 shrink-0">
-                                <MeterBar pct={record.overall_pct} colorClass={overallTone.bar} />
+                                <MeterBar pct={overallNum ?? 0} colorClass={overallTone.bar} />
                               </div>
                               <span
                                 className={cn(
@@ -879,7 +896,7 @@ export default function EligibilityPage() {
                                 <span
                                   className={cn('h-1.5 w-1.5 rounded-full shrink-0', lowestTone.dot)}
                                   title={
-                                    record.lowest_subject_pct < 45
+                                    lowestNum < 45
                                       ? 'Subject below 45%'
                                       : 'Subject in 45–49.9% borderline band'
                                   }

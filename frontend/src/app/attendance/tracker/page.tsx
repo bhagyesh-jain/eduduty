@@ -1266,7 +1266,15 @@ export default function SeatingTrackerPage() {
                           }
                         >
                           <SelectTrigger className="h-8 text-xs w-[122px] bg-background/60" aria-label="Filter by attendance status">
-                            <SelectValue placeholder="All marks" />
+                            <SelectValue placeholder="All marks">
+                              {statusFilter === "present"
+                                ? "Present"
+                                : statusFilter === "absent"
+                                ? "Absent"
+                                : statusFilter === "unmarked"
+                                ? "Unmarked"
+                                : "All marks"}
+                            </SelectValue>
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value="all" className="text-xs">All marks</SelectItem>
@@ -1481,7 +1489,7 @@ export default function SeatingTrackerPage() {
                           <CardHeader className="p-4 sm:p-5 border-b border-border/60 space-y-3">
                             <div className="flex flex-wrap items-center justify-between gap-3">
                               <div className="flex items-center gap-3 min-w-0">
-                                <div className="h-9 w-9 rounded-lg bg-secondary text-secondary-foreground flex items-center justify-center font-mono font-semibold text-sm shrink-0">
+                                <div className="h-9 min-w-[2.5rem] w-auto px-2.5 rounded-lg bg-secondary text-secondary-foreground flex items-center justify-center font-mono font-semibold text-sm whitespace-nowrap shrink-0">
                                   {room.room_number}
                                 </div>
                                 <div className="min-w-0">

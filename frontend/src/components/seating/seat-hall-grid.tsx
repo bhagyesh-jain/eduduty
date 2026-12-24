@@ -186,7 +186,7 @@ function SeatSlotButton({
       <div className="w-full min-w-0 mt-1">
         <div
           className={cn(
-            "font-mono tabular-nums text-[11px] font-semibold tracking-tight leading-tight truncate",
+            "font-mono tabular-nums text-[11px] font-semibold tracking-tight leading-tight whitespace-nowrap",
             mark === "Present"
               ? "text-emerald-900 dark:text-emerald-200"
               : mark === "Absent"
@@ -213,7 +213,7 @@ export function SeatHallGrid({
   statusFilter,
   selectedKey,
   onSelectSeat,
-  columnsPerRow = 3,
+  columnsPerRow = 2,
 }: {
   roomId: number
   roomNumber: string
@@ -254,8 +254,8 @@ export function SeatHallGrid({
         </div>
       </div>
 
-      {/* Column Headers (visible on desktop where 3 columns line up) */}
-      <div className="hidden lg:grid grid-cols-[2.25rem_minmax(0,1fr)] gap-3 items-center px-1">
+      {/* Column Headers (visible on desktop/tablet matching bench columns) */}
+      <div className="hidden md:grid grid-cols-[2.25rem_minmax(0,1fr)] gap-3 items-center px-1">
         <span />
         <div
           className="grid gap-3"
@@ -287,7 +287,12 @@ export function SeatHallGrid({
               </div>
 
               {/* Desks in Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+              <div
+                className={cn(
+                  "grid grid-cols-1 gap-2.5 sm:gap-3",
+                  columnsPerRow >= 3 ? "sm:grid-cols-2 lg:grid-cols-3" : "md:grid-cols-2"
+                )}
+              >
                 {rowSeats.map((seat, colIdx) => {
                   const flatIndex = rowIdx * columnsPerRow + colIdx
                   const seatLabel = seat.seat_number || String(flatIndex + 1)
