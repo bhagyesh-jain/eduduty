@@ -28,7 +28,11 @@ BEGIN;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- 2. Pre-create least-privilege ai_reader role (remains NOLOGIN until step 4)
+--    (On managed Supabase PostgreSQL 17, non-superuser postgres cannot pass
+--     NOSUPERUSER/NOBYPASSRLS in ALTER ROLE even when those flags are already false.)
 DO $$
+DECLARE
+    role_rec RECORD;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ai_reader') THEN
         CREATE ROLE ai_reader WITH
@@ -40,13 +44,20 @@ BEGIN
             NOINHERIT;
         RAISE NOTICE 'Created role ai_reader (NOLOGIN, least-privilege).';
     ELSE
-        ALTER ROLE ai_reader WITH
-            NOSUPERUSER
-            NOBYPASSRLS
-            NOCREATEDB
-            NOCREATEROLE
-            NOINHERIT;
-        RAISE NOTICE 'Reconciled role ai_reader attributes.';
+        SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolinherit
+        INTO role_rec
+        FROM pg_roles
+        WHERE rolname = 'ai_reader';
+
+        IF role_rec.rolsuper OR role_rec.rolbypassrls OR role_rec.rolcreatedb
+           OR role_rec.rolcreaterole OR role_rec.rolinherit THEN
+            RAISE EXCEPTION
+                'SECURITY DEFECT: ai_reader has unsafe attributes (super=%, bypassrls=%, createdb=%, createrole=%, inherit=%). Manual remediation by a superuser is required.',
+                role_rec.rolsuper, role_rec.rolbypassrls, role_rec.rolcreatedb,
+                role_rec.rolcreaterole, role_rec.rolinherit;
+        END IF;
+
+        RAISE NOTICE 'Verified existing role ai_reader has least-privilege attributes.';
     END IF;
 END
 $$;
