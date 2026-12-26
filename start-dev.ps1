@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Starts the EduDuty development stack (FastAPI backend and Next.js frontend).
 
