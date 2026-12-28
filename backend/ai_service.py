@@ -523,25 +523,31 @@ def execute_write_op(
 
         avail_list = crud.check_faculty_availability(db, day or "MON", start, end)
         fac_avail = next((a for a in avail_list if a.faculty_id == faculty.id), None)
-        if fac_avail and fac_avail.status in ("Blocked", "Exempt"):
-            raise ValueError(f"Faculty '{faculty.name}' cannot be assigned due to conflict: {fac_avail.status} ({fac_avail.reason})")
+        if crud.is_faculty_exempt(faculty) or (fac_avail and fac_avail.status in ("Blocked", "Exempt")):
+            reason = fac_avail.reason if fac_avail else "Exempt from invigilation duty"
+            status_lbl = fac_avail.status if fac_avail else "Exempt"
+            raise ValueError(f"Faculty '{faculty.name}' cannot be assigned due to conflict: {status_lbl} ({reason})")
 
         existing_duty = db.query(models.InvigilationDuty).filter(
             models.InvigilationDuty.mst_exam_id == exam.id,
             models.InvigilationDuty.faculty_id == faculty.id,
-            models.InvigilationDuty.room_id != room.id
+            models.InvigilationDuty.status == "Assigned",
         ).first()
         if existing_duty:
-            raise ValueError(f"Faculty '{faculty.name}' is already assigned to another room for {label}.")
+            raise ValueError(f"Faculty '{faculty.name}' is already assigned to a room for {label}.")
 
-        duty = db.query(models.InvigilationDuty).filter_by(
-            mst_exam_id=exam.id, room_id=room.id
-        ).first()
+        duty = (
+            db.query(models.InvigilationDuty)
+            .filter(
+                models.InvigilationDuty.mst_exam_id == exam.id,
+                models.InvigilationDuty.room_id == room.id,
+                models.InvigilationDuty.status != "Assigned",
+            )
+            .first()
+        )
         if not duty:
             duty = models.InvigilationDuty(mst_exam_id=exam.id, room_id=room.id, status="Unfilled")
             db.add(duty)
-        elif duty.status == "Assigned" and duty.faculty_id != faculty.id:
-            raise ValueError("Duty already assigned to another faculty. Use replace workflow.")
 
         duty.faculty_id = faculty.id
         duty.status = "Assigned"

@@ -2502,6 +2502,23 @@ def list_duties(
     duties = db.query(models.InvigilationDuty).filter_by(mst_exam_id=mst_exam_id).all()
     rooms = {r.id: r.room_number for r in db.query(models.Room).all()}
     fac = {f.id: f.name for f in db.query(models.Faculty).all()}
+    duty_ids = [d.id for d in duties]
+    rep_map = {}
+    if duty_ids:
+        reps = (
+            db.query(models.DutyReplacement)
+            .filter(models.DutyReplacement.duty_id.in_(duty_ids))
+            .order_by(models.DutyReplacement.changed_at.desc())
+            .all()
+        )
+        for rep in reps:
+            if rep.duty_id not in rep_map and rep.original_faculty:
+                rep_map[rep.duty_id] = fac.get(rep.original_faculty)
+
+    duties_sorted = sorted(
+        duties,
+        key=lambda d: (rooms.get(d.room_id, str(d.room_id)), d.id),
+    )
     return [{
         "id": d.id,
         "room_id": d.room_id,
@@ -2509,7 +2526,8 @@ def list_duties(
         "faculty_id": d.faculty_id,
         "faculty_name": fac.get(d.faculty_id),
         "status": d.status,
-    } for d in duties]
+        "replaced_from": rep_map.get(d.id),
+    } for d in duties_sorted]
 
 
 @app.post("/mst/duties/assign")
@@ -2518,14 +2536,64 @@ def assign_duty(
     user: models.User = Depends(require_permission("duty.assign")),
     db: Session = Depends(get_db)
 ):
-    d = db.query(models.InvigilationDuty).filter_by(
-        mst_exam_id=req.mst_exam_id, room_id=req.room_id).first()
-    old_faculty = d.faculty_id if d else None
-    if not d:
-        d = models.InvigilationDuty(mst_exam_id=req.mst_exam_id, room_id=req.room_id,
-                                    status="Unfilled")
-        db.add(d)
-        db.flush()
+    fac = db.query(models.Faculty).filter_by(id=req.faculty_id).first()
+    if not fac or not getattr(fac, "active", True):
+        raise HTTPException(status_code=404, detail="Faculty member not found.")
+    if crud.is_faculty_exempt(fac):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Faculty '{fac.name}' is exempt from invigilation duty and cannot be assigned.",
+        )
+
+    exam = db.query(models.MstExam).filter_by(id=req.mst_exam_id).first()
+    if not exam or not getattr(exam, "active", True):
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    room = db.query(models.Room).filter_by(id=req.room_id).first()
+    if not room or not getattr(room, "active", True):
+        raise HTTPException(status_code=404, detail="Room not found.")
+
+    # Check whether faculty is already assigned to another slot in the same exam
+    dup_q = db.query(models.InvigilationDuty).filter(
+        models.InvigilationDuty.mst_exam_id == req.mst_exam_id,
+        models.InvigilationDuty.faculty_id == req.faculty_id,
+        models.InvigilationDuty.status == "Assigned",
+    )
+    if req.duty_id is not None:
+        dup_q = dup_q.filter(models.InvigilationDuty.id != req.duty_id)
+    dup = dup_q.first()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Faculty '{fac.name}' is already assigned to another invigilation slot in {exam.label}.",
+        )
+
+    d = None
+    if req.duty_id is not None:
+        d = db.query(models.InvigilationDuty).filter_by(id=req.duty_id).first()
+        if not d:
+            raise HTTPException(status_code=404, detail="Duty record not found.")
+    else:
+        d = (
+            db.query(models.InvigilationDuty)
+            .filter(
+                models.InvigilationDuty.mst_exam_id == req.mst_exam_id,
+                models.InvigilationDuty.room_id == req.room_id,
+                models.InvigilationDuty.status != "Assigned",
+            )
+            .first()
+        )
+        if not d:
+            d = models.InvigilationDuty(
+                mst_exam_id=req.mst_exam_id,
+                room_id=req.room_id,
+                status="Unfilled",
+            )
+            db.add(d)
+            db.flush()
+
+    old_faculty = d.faculty_id
+    d.room_id = req.room_id
     d.faculty_id = req.faculty_id
     d.status = "Assigned"
     d.assigned_at = _dt.datetime.utcnow()
@@ -2539,7 +2607,87 @@ def assign_duty(
         changed_by=user.id,
     ))
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "id": d.id}
+
+
+@app.post("/mst/duties/{duty_id}/mark-absent")
+def mark_duty_absent(
+    duty_id: int,
+    req: schemas.DutyMarkAbsentIn,
+    user: models.User = Depends(require_permission("duty.assign")),
+    db: Session = Depends(get_db),
+):
+    if not req.reason or not req.reason.strip():
+        raise HTTPException(status_code=400, detail="A non-empty reason is required when marking a faculty member absent.")
+
+    d = db.query(models.InvigilationDuty).filter_by(id=duty_id).first()
+    if not d:
+        raise HTTPException(status_code=404, detail="Duty not found")
+
+    old_fac_id = d.faculty_id
+    clean_reason = req.reason.strip()
+
+    if req.replacement_faculty_id is not None:
+        rep_fac = db.query(models.Faculty).filter_by(id=req.replacement_faculty_id).first()
+        if not rep_fac or not getattr(rep_fac, "active", True):
+            raise HTTPException(status_code=404, detail="Replacement faculty not found.")
+        if crud.is_faculty_exempt(rep_fac):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Replacement faculty '{rep_fac.name}' is exempt and cannot be assigned.",
+            )
+        if rep_fac.id == old_fac_id:
+            raise HTTPException(status_code=400, detail="Replacement faculty must be different from absent faculty.")
+        dup = (
+            db.query(models.InvigilationDuty)
+            .filter(
+                models.InvigilationDuty.mst_exam_id == d.mst_exam_id,
+                models.InvigilationDuty.faculty_id == rep_fac.id,
+                models.InvigilationDuty.status == "Assigned",
+                models.InvigilationDuty.id != d.id,
+            )
+            .first()
+        )
+        if dup:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Faculty '{rep_fac.name}' is already assigned to another slot in this exam.",
+            )
+
+        db.add(models.DutyReplacement(
+            duty_id=d.id,
+            original_faculty=old_fac_id,
+            replacement_faculty=rep_fac.id,
+            reason=clean_reason,
+            changed_by=user.id,
+        ))
+        d.faculty_id = rep_fac.id
+        d.status = "Assigned"
+        d.assigned_at = _dt.datetime.utcnow()
+        db.add(models.AuditLog(
+            table_name="invigilation_duties",
+            record_id=d.id,
+            field_changed="faculty_id",
+            old_value=str(old_fac_id) if old_fac_id else None,
+            new_value=str(rep_fac.id),
+            changed_by=user.id,
+            reason=f"Duty absent replacement: {clean_reason}",
+        ))
+        db.commit()
+        return {"ok": True, "status": "Assigned", "replacement_faculty_id": rep_fac.id, "replacement_faculty_name": rep_fac.name}
+
+    d.status = "Absent"
+    db.add(models.AuditLog(
+        table_name="invigilation_duties",
+        record_id=d.id,
+        field_changed="status",
+        old_value="Assigned",
+        new_value="Absent",
+        changed_by=user.id,
+        reason=f"Faculty marked absent: {clean_reason}",
+    ))
+    db.commit()
+    return {"ok": True, "status": "Absent"}
 
 
 @app.post("/mst/duties/unassign/{duty_id}")
@@ -2569,6 +2717,7 @@ def unassign_duty(
 
 class AutoScheduleIn(BaseModel):
     mst_exam_ids: list[int]
+    invigilators_per_room: int = 2
 
 @app.post("/mst/duties/auto-schedule")
 def auto_schedule_duties(
@@ -2576,10 +2725,14 @@ def auto_schedule_duties(
     user: models.User = Depends(require_permission("duty.generate")),
     db: Session = Depends(get_db)
 ):
-    """Propose invigilation duties. Nothing is saved — review first, then apply."""
+    """Propose invigilation duties (>=2 per room). Nothing is saved — review first, then apply."""
     if not req.mst_exam_ids:
         raise HTTPException(status_code=400, detail="Pick at least one exam")
-    return crud.propose_invigilation_duties(db, req.mst_exam_ids)
+    return crud.propose_invigilation_duties(
+        db,
+        req.mst_exam_ids,
+        invigilators_per_room=max(1, req.invigilators_per_room),
+    )
 
 
 class ApplyProposalIn(BaseModel):
@@ -2596,7 +2749,10 @@ def apply_scheduled_duties(
     for a in req.assignments:
         if not all(k in a for k in ("mst_exam_id", "room_id", "faculty_id")):
             raise HTTPException(status_code=400, detail=f"Bad assignment: {a}")
-    return crud.apply_duty_proposal(db, req.assignments, user.id)
+    try:
+        return crud.apply_duty_proposal(db, req.assignments, user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/mst/faculty-status", response_model=list[schemas.FacultyExamStatusOut])
@@ -2643,7 +2799,8 @@ def faculty_status_for_exam(
         elif r.status == "Exempt":
             status, reason = "Exempt", r.reason
         else:
-            status, reason = "Available", "Free for invigilation duty"
+            status = "Available"
+            reason = r.reason if (r.reason and r.reason != "No class or duty conflict") else "Free for invigilation duty"
         out.append({
             "faculty_id": r.faculty_id,
             "faculty_name": r.faculty_name,
@@ -2666,9 +2823,9 @@ def faculty_exam_grid(
     Returns every exam slot × every faculty member so the frontend can render
     a full free/busy timetable grid without multiple round-trips.
     """
-    exams = db.query(models.MstExam).order_by(
+    exams = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).order_by(
         models.MstExam.exam_date, models.MstExam.time_slot).all()
-    all_faculty = db.query(models.Faculty).order_by(models.Faculty.name).all()
+    all_faculty = db.query(models.Faculty).filter(models.Faculty.active.is_(True)).order_by(models.Faculty.name).all()
     all_duties = db.query(models.InvigilationDuty).all()
     rooms_map = {r.id: r.room_number for r in db.query(models.Room).all()}
     active_tt = crud.active_timetable_query(db).all()
@@ -2714,7 +2871,7 @@ def faculty_exam_grid(
             if (exam.id, f.id) in duty_lookup:
                 cell_status = "on_duty"
                 cell_reason = f"Room {duty_lookup[(exam.id, f.id)]}"
-            elif f.exempt_from_duty:
+            elif crud.is_faculty_exempt(f):
                 cell_status = "exempt"
                 cell_reason = f.exempt_reason or "Exempt"
             else:

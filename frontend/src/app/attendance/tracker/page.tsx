@@ -807,6 +807,7 @@ export default function SeatingTrackerPage() {
       ])
       setDuties(d)
       setFaculty(f)
+      setAssignSel((p) => ({ ...p, [roomId]: "" }))
       toast({ title: "Invigilator assigned" })
     } catch (err) {
       toast({ title: "Assign failed", description: (err as Error).message, variant: "destructive" })
@@ -829,9 +830,12 @@ export default function SeatingTrackerPage() {
     }
   }
 
-  const dutyByRoom = useMemo(() => {
-    const m: Record<number, Duty> = {}
-    for (const d of duties) m[d.room_id] = d
+  const dutiesByRoom = useMemo(() => {
+    const m: Record<number, Duty[]> = {}
+    for (const d of duties) {
+      if (!m[d.room_id]) m[d.room_id] = []
+      m[d.room_id].push(d)
+    }
     return m
   }, [duties])
 
@@ -1444,7 +1448,7 @@ export default function SeatingTrackerPage() {
                               .sort((a, b) =>
                                 a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true })
                               )
-                            const duty = dutyByRoom[r.room_id]
+                            const roomDuties = (dutiesByRoom[r.room_id] || []).filter((d) => d.faculty_name)
                             const cap = getRoomCapacity(r)
                             return (
                               <tr key={r.room_id} className="hover:bg-muted/30 transition-colors duration-150">
@@ -1469,8 +1473,10 @@ export default function SeatingTrackerPage() {
                                   <span className="text-muted-foreground text-[10px]">({b2.length})</span>
                                 </td>
                                 <td className="py-2.5 px-3">
-                                  {duty?.faculty_name ? (
-                                    <span className="text-foreground">{duty.faculty_name}</span>
+                                  {roomDuties.length > 0 ? (
+                                    <span className="text-foreground">
+                                      {roomDuties.map((d) => d.faculty_name).join(", ")}
+                                    </span>
                                   ) : (
                                     <span className="text-muted-foreground">Unassigned</span>
                                   )}
@@ -1516,11 +1522,16 @@ export default function SeatingTrackerPage() {
                     className="space-y-4"
                   >
                     {displayedRooms.map((room) => {
-                      const duty = dutyByRoom[room.room_id]
+                      const roomDuties = (dutiesByRoom[room.room_id] || []).filter((d) => d.faculty_name)
                       const cap = getRoomCapacity(room)
                       const occupied = getRoomOccupied(room)
                       const roomPct = cap > 0 ? Math.round((occupied / cap) * 100) : 0
-                      const availableFaculty = faculty.filter((f) => f.status === "Available")
+                      const availableFaculty = faculty.filter(
+                        (f) =>
+                          f.status === "Available" &&
+                          !["SHB", "PG", "VK"].includes((f.abbreviation || "").trim().toUpperCase()) &&
+                          !/\b(shilpa\s*bhalerao|praveen\s*gupta|vandana\s*kate|praveen|vandana)\b/i.test(f.faculty_name)
+                      )
                       const busyFaculty = faculty.filter((f) => f.status === "Teaching")
                       const exemptFaculty = faculty.filter((f) => f.status === "Exempt")
 
@@ -1582,22 +1593,22 @@ export default function SeatingTrackerPage() {
                               </div>
 
                               <div className="flex flex-wrap items-center gap-2">
-                                {duty?.faculty_name ? (
-                                  <div className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs">
+                                {roomDuties.map((d) => (
+                                  <div key={d.id} className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs">
                                     <GraduationCap className="h-3.5 w-3.5 text-primary shrink-0" />
-                                    <span className="font-medium text-foreground">{duty.faculty_name}</span>
+                                    <span className="font-medium text-foreground">{d.faculty_name}</span>
                                     {!isReadOnly && (
                                       <button
                                         type="button"
-                                        onClick={() => unassignDuty(duty.id)}
+                                        onClick={() => unassignDuty(d.id)}
                                         className="ml-1 text-[11px] text-muted-foreground hover:text-destructive transition-colors"
                                       >
                                         Remove
                                       </button>
                                     )}
                                   </div>
-                                ) : (
-                                  !isReadOnly && (
+                                ))}
+                                {!isReadOnly && roomDuties.length < 2 && (
                                     <div className="flex items-center gap-1.5">
                                       <Select
                                         value={assignSel[room.room_id] ?? ""}
@@ -1605,8 +1616,12 @@ export default function SeatingTrackerPage() {
                                           setAssignSel((p) => ({ ...p, [room.room_id]: v ?? "" }))
                                         }
                                       >
-                                        <SelectTrigger className="w-[165px] h-8 text-xs">
-                                          <SelectValue placeholder="Assign invigilator" />
+                                        <SelectTrigger className="w-[185px] h-8 text-xs">
+                                          <SelectValue placeholder="Assign invigilator">
+                                            {assignSel[room.room_id]
+                                              ? (availableFaculty.find((f) => String(f.faculty_id) === assignSel[room.room_id])?.faculty_name ?? "Select invigilator")
+                                              : "Assign invigilator"}
+                                          </SelectValue>
                                         </SelectTrigger>
                                         <SelectContent className="max-h-[280px]">
                                           {availableFaculty.length > 0 && (
@@ -1675,7 +1690,6 @@ export default function SeatingTrackerPage() {
                                         Assign
                                       </Button>
                                     </div>
-                                  )
                                 )}
 
                                 {examId && (

@@ -262,6 +262,11 @@ class DutyAssignIn(BaseModel):
     mst_exam_id: int
     room_id: int
     faculty_id: int
+    duty_id: Optional[int] = None
+
+class DutyMarkAbsentIn(BaseModel):
+    reason: str
+    replacement_faculty_id: Optional[int] = None
 
 class DutyOut(BaseModel):
     id: int
@@ -270,6 +275,7 @@ class DutyOut(BaseModel):
     faculty_id: Optional[int] = None
     faculty_name: Optional[str] = None
     status: str
+    replaced_from: Optional[str] = None
 
 class FacultyExamStatusOut(BaseModel):
     faculty_id: int
