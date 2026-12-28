@@ -347,7 +347,7 @@ def _validate_read_sql(sql: str) -> str:
     # Reject semicolon chaining
     stripped = raw.rstrip(";").strip()
     if ";" in stripped:
-        raise ValueError("Multi-statement SQL queries or semicolon-chaining are forbidden.")
+        raise ValueError("Multi-statement SQL queries are forbidden.")
 
     # Reject PRAGMA or ATTACH
     upper_raw = raw.upper()
@@ -371,7 +371,7 @@ def _validate_read_sql(sql: str) -> str:
         raise ValueError("Exactly one SQL statement is allowed.")
 
     stmt = statements[0]
-    if stmt is None or not isinstance(stmt, exp.Select):
+    if stmt is None or not isinstance(stmt, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
         raise ValueError("Only SELECT statements are allowed.")
 
     # Block destructive or administrative operations inside CTEs or subqueries
@@ -383,22 +383,189 @@ def _validate_read_sql(sql: str) -> str:
         if list(stmt.find_all(forbidden)):
             raise ValueError("Query contains forbidden data manipulation or administrative operations.")
 
-    # Collect CTE aliases
+    # Collect CTE aliases across the entire query AST and forbid shadowing allowed views
     cte_names = set()
-    if stmt.ctes:
-        for cte in stmt.ctes:
-            if cte.alias_or_name:
-                cte_names.add(cte.alias_or_name.lower())
+    for cte in stmt.find_all(exp.CTE):
+        if cte.alias_or_name:
+            cte_alias = cte.alias_or_name.lower()
+            if cte_alias in ALLOWED_READ_VIEWS:
+                raise ValueError(f"CTE alias '{cte_alias}' cannot shadow protected reporting views.")
+            cte_names.add(cte_alias)
 
-    # Ensure all tables/views referenced are in ALLOWED_READ_VIEWS
-    tables = [t.name.lower() for t in stmt.find_all(exp.Table) if t.name]
-    for table in tables:
-        if table in cte_names:
+    # Ensure all tables/views referenced are unqualified and in ALLOWED_READ_VIEWS
+    for t in stmt.find_all(exp.Table):
+        if t.db or t.catalog:
+            raise ValueError("Schema-qualified table names are forbidden.")
+        table = (t.name or "").lower()
+        if not table or table in cte_names:
             continue
         if table not in ALLOWED_READ_VIEWS:
             raise ValueError(f"Access to '{table}' is not permitted. Allowed: {sorted(ALLOWED_READ_VIEWS)}")
 
     return stripped
+
+
+# ── Structured Reporting Operations (Production Path) ─────────────────────────
+
+STRUCTURED_REPORTING_OPS = {
+    "get_eligibility_summary": {
+        "description": "Aggregated count of eligible, borderline, ineligible, and missing students per class/exam.",
+        "view": "ai_eligibility_summary",
+        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": False,
+        "allowed_args": {"class_name", "mst_label"},
+    },
+    "get_attendance_summary": {
+        "description": "Per-student overall and lowest subject attendance percentages.",
+        "view": "ai_attendance_summary",
+        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"class_name", "roll_number", "min_pct", "max_pct"},
+    },
+    "get_vt_candidates": {
+        "description": "List students flagged for Virtual Test candidates based on MST status.",
+        "view": "ai_vt_candidates",
+        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"class_name", "roll_number"},
+    },
+    "get_duty_roster": {
+        "description": "Invigilation duty allocation details per exam date, room, and faculty.",
+        "view": "ai_duty_roster",
+        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"mst_label", "room_number", "faculty_name"},
+    },
+    "get_vt_follow_up_status": {
+        "description": "VT follow-up statuses, appearance records, and override reasons.",
+        "view": "v_vt_follow_up_status",
+        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"class_name", "roll_number", "final_status"},
+    },
+}
+
+STRUCTURED_READ_PROMPT = """
+You are a reporting assistant for an MST (midterm exam) operations database.
+Your job is to select the appropriate reporting operation and extract typed arguments as JSON.
+
+Available operations:
+1. get_eligibility_summary
+   Arguments: {"class_name": "...", "mst_label": "MST-1 or MST-2"}
+
+2. get_attendance_summary
+   Arguments: {"class_name": "...", "roll_number": "...", "min_pct": float, "max_pct": float}
+
+3. get_vt_candidates
+   Arguments: {"class_name": "...", "roll_number": "..."}
+
+4. get_duty_roster
+   Arguments: {"mst_label": "...", "room_number": "...", "faculty_name": "..."}
+
+5. get_vt_follow_up_status
+   Arguments: {"class_name": "...", "roll_number": "...", "final_status": "compulsory|excused|completed|not_required|under_review"}
+
+Rules:
+1. Return ONLY valid JSON: {"operation": "<op_name>", "arguments": {...}}
+2. Omit any arguments that are not explicitly present in the query.
+3. If the request is ambiguous or does not match these operations, return: {"operation": "unsupported", "arguments": {}}
+"""
+
+
+def execute_structured_reporting_op(
+    op_name: str,
+    args: dict,
+    read_db: Session,
+    current_user: Optional[models.User] = None,
+    scope_class_names: Optional[set] = None,
+    user_faculty_name: Optional[str] = None,
+) -> dict:
+    """
+    Execute a production-grade fixed reporting query with typed arguments and server-enforced scope.
+    The LLM chooses the operation and arguments; the server owns SQL generation and authorization.
+    """
+    if op_name not in STRUCTURED_REPORTING_OPS:
+        raise ValueError(f"Unknown reporting operation '{op_name}'. Allowed: {set(STRUCTURED_REPORTING_OPS.keys())}")
+
+    meta = STRUCTURED_REPORTING_OPS[op_name]
+    user_role = current_user.role if current_user else "VIEWER"
+    if user_role not in meta["permitted_roles"]:
+        raise ValueError(f"Role '{user_role}' is not authorized to execute operation '{op_name}'.")
+
+    view_name = meta["view"]
+    where_clauses = []
+    params = {}
+
+    # 1. Enforce Server-Derived Role Scope on student reporting views
+    if scope_class_names is not None and view_name != "ai_duty_roster":
+        if scope_class_names:
+            p_keys = []
+            for idx, cname in enumerate(sorted(scope_class_names)):
+                pk = f"scope_cls_{idx}"
+                params[pk] = cname
+                p_keys.append(f":{pk}")
+            where_clauses.append(f"class_name IN ({', '.join(p_keys)})")
+        else:
+            where_clauses.append("1=0")
+
+    # 2. Process Typed User Arguments
+    for key, val in (args or {}).items():
+        if key not in meta["allowed_args"] or val is None:
+            continue
+        if key == "class_name":
+            params["arg_cname"] = str(val).strip()
+            where_clauses.append("class_name = :arg_cname")
+        elif key == "mst_label":
+            params["arg_mst"] = str(val).strip()
+            where_clauses.append("mst_label = :arg_mst")
+        elif key == "roll_number":
+            params["arg_roll"] = str(val).strip()
+            where_clauses.append("roll_number = :arg_roll")
+        elif key == "room_number":
+            params["arg_room"] = str(val).strip()
+            where_clauses.append("room_number = :arg_room")
+        elif key == "faculty_name":
+            params["arg_fac"] = f"%{str(val).strip()}%"
+            where_clauses.append("LOWER(faculty_name) LIKE LOWER(:arg_fac)")
+        elif key == "final_status":
+            params["arg_status"] = str(val).strip()
+            where_clauses.append("final_status = :arg_status")
+        elif key == "min_pct":
+            try:
+                params["arg_min_pct"] = float(val)
+                where_clauses.append("overall_pct >= :arg_min_pct")
+            except (ValueError, TypeError):
+                where_clauses.append("1=0")
+        elif key == "max_pct":
+            try:
+                params["arg_max_pct"] = float(val)
+                where_clauses.append("overall_pct <= :arg_max_pct")
+            except (ValueError, TypeError):
+                where_clauses.append("1=0")
+
+    where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    sql = f"SELECT * FROM {view_name}{where_sql}"
+
+    is_pg = _is_pg_session(read_db)
+    try:
+        if is_pg:
+            _inject_pg_identity_context(read_db, current_user)
+        rows = read_db.execute(text(sql), params).fetchmany(100)
+        data = [dict(r._mapping) for r in rows]
+    finally:
+        if is_pg:
+            try:
+                read_db.rollback()
+            except Exception:
+                pass
+
+    return {
+        "operation": op_name,
+        "view": view_name,
+        "pii_contained": meta["pii"],
+        "count": len(data),
+        "data": data,
+    }
 
 
 # ── Write op dispatcher ────────────────────────────────────────────────────────
@@ -611,6 +778,8 @@ async def handle_ai_message(
     message: str,
     db: Session,
     read_db: Optional[Session] = None,
+    scope_class_names: Optional[set] = None,
+    user_faculty_name: Optional[str] = None,
     current_user: Optional[models.User] = None,
 ) -> dict:
     """
@@ -656,6 +825,13 @@ async def handle_ai_message(
                 break
 
         if matched_student:
+            if scope_class_names is not None:
+                stu_cls = db.query(models.Class.name).filter(models.Class.id == matched_student.class_id).scalar()
+                if not stu_cls or stu_cls not in scope_class_names:
+                    return {
+                        "type": "answer",
+                        "content": "Access denied: That student record is outside your assigned academic scope.",
+                    }
             return {
                 "type": "pdf_link",
                 "content": f"/pdf/student/{matched_student.roll_number}",
@@ -829,17 +1005,103 @@ async def handle_ai_message(
             return {"type": "error", "content": "AI read-only database connection is unavailable."}
 
     try:
+        app_env = os.environ.get("APP_ENV", "").strip().lower()
+        is_dev_env = app_env in ("development", "dev", "test", "testing")
+        raw_freeform = os.environ.get("ENABLE_FREEFORM_SQL_READ", "false").strip().lower() in ("true", "1", "yes")
+        enable_freeform = raw_freeform and is_dev_env
+
+        if not enable_freeform:
+            try:
+                raw_json = await _llm_chat(STRUCTURED_READ_PROMPT, message)
+                raw_json = re.sub(r"```[a-z]*\n?", "", raw_json).strip()
+                op_json = json.loads(raw_json)
+                if not isinstance(op_json, dict):
+                    raise ValueError("Structured output must be a JSON object.")
+
+                op_name = op_json.get("operation")
+                op_args = op_json.get("arguments", {})
+
+                if op_name == "unsupported" or op_name not in STRUCTURED_REPORTING_OPS:
+                    return {
+                        "type": "answer",
+                        "content": "I could not map your query to a supported reporting operation. Please specify a class, exam label, or roll number.",
+                    }
+
+                op_res = execute_structured_reporting_op(
+                    op_name=op_name,
+                    args=op_args if isinstance(op_args, dict) else {},
+                    read_db=reader_session,
+                    current_user=current_user,
+                    scope_class_names=scope_class_names,
+                    user_faculty_name=user_faculty_name,
+                )
+
+                payload_str = _aggregate_for_cloud(op_res["data"]) if _is_cloud_allowed() else str(op_res["data"])
+                try:
+                    formatted = await _llm_chat(
+                        FORMAT_SYSTEM_PROMPT,
+                        f"Question: {message}\nQuery result: {payload_str}",
+                        temperature=0.3,
+                    )
+                except (ConnectionError, RuntimeError):
+                    formatted = f"Retrieved **{op_res['count']}** matching record(s) from `{op_res['view']}`."
+                return {
+                    "type": "answer",
+                    "content": formatted,
+                    "structured_op": op_res,
+                }
+            except (ConnectionError, RuntimeError):
+                return _heuristic_answer(
+                    message,
+                    reader_session,
+                    current_user=current_user,
+                    scope_class_names=scope_class_names,
+                )
+            except (json.JSONDecodeError, ValueError) as e:
+                return {"type": "error", "content": f"Structured reporting classification failed: {e}"}
+
+        # ── Dev/Test Free-Form Path: Text-to-SQL + CTE Scope Injection ────────
         sql_raw = await _llm_chat(READ_SYSTEM_PROMPT, message)
         sql = _validate_read_sql(sql_raw)
 
         is_pg = _is_pg_session(reader_session)
+        query_params = {}
+        if scope_class_names is not None and not is_pg:
+            if scope_class_names:
+                param_names = []
+                for idx, cname in enumerate(sorted(scope_class_names)):
+                    pkey = f"scope_cls_{idx}"
+                    query_params[pkey] = cname
+                    param_names.append(f":{pkey}")
+                where_class_clause = f"WHERE class_name IN ({', '.join(param_names)})"
+            else:
+                where_class_clause = "WHERE 1=0"
+
+            if user_faculty_name:
+                query_params["user_fac_name"] = user_faculty_name
+                where_fac_clause = "WHERE LOWER(faculty_name) = LOWER(:user_fac_name)"
+            else:
+                where_fac_clause = ""
+
+            cte_prefix = (
+                "WITH\n"
+                f"ai_eligibility_summary AS (SELECT * FROM main.ai_eligibility_summary {where_class_clause}),\n"
+                f"ai_attendance_summary AS (SELECT * FROM main.ai_attendance_summary {where_class_clause}),\n"
+                f"ai_vt_candidates AS (SELECT * FROM main.ai_vt_candidates {where_class_clause}),\n"
+                f"v_vt_follow_up_status AS (SELECT * FROM main.v_vt_follow_up_status {where_class_clause}),\n"
+                f"ai_duty_roster AS (SELECT * FROM main.ai_duty_roster {where_fac_clause})\n"
+            )
+            final_sql = f"{cte_prefix}\n{sql}"
+        else:
+            final_sql = sql
+
         try:
             if is_pg:
                 try:
                     _inject_pg_identity_context(reader_session, current_user)
                 except RuntimeError:
                     return {"type": "error", "content": "AI read-only security context is not configured."}
-            rows = reader_session.execute(text(sql)).fetchall()
+            rows = reader_session.execute(text(final_sql), query_params).fetchall()
         except Exception as exc:
             logger.warning("AI read SQL failed: %s", exc)
             return {"type": "error", "content": "AI read query rejected or failed on read-only connection."}
@@ -869,7 +1131,12 @@ async def handle_ai_message(
         return {"type": "error", "content": f"Query rejected: {e}"}
     except Exception:
         # LLM unreachable — answer using local read-only query engine (never primary write session)
-        return _heuristic_answer(message, reader_session, current_user=current_user)
+        return _heuristic_answer(
+            message,
+            reader_session,
+            current_user=current_user,
+            scope_class_names=scope_class_names,
+        )
     finally:
         if owns_reader and reader_session is not None:
             reader_session.close()
@@ -935,6 +1202,7 @@ def _heuristic_answer(
     message: str,
     db: Session,
     current_user: Optional[models.User] = None,
+    scope_class_names: Optional[set] = None,
 ) -> dict:
     """Accurately answers queries directly from the approved AI views without leaking schema internals."""
     msg = message.lower().strip()
@@ -976,7 +1244,10 @@ def _heuristic_answer(
                 _inject_pg_identity_context(conn, current_user)
             classes_with_data = []
 
-        all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes ORDER BY name")).fetchall()]
+        all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes WHERE active IS TRUE ORDER BY name")).fetchall()]
+        if scope_class_names is not None:
+            classes_with_data = [c for c in classes_with_data if c in scope_class_names]
+            all_classes_in_db = [c for c in all_classes_in_db if c in scope_class_names]
 
         # 3. Resolve Target Class dynamically from DB class names
         target_class = None
@@ -1263,7 +1534,7 @@ def _heuristic_answer(
                 params
             ).fetchall()
 
-            exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams ORDER BY id")).fetchall()
+            exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams WHERE active IS TRUE ORDER BY id")).fetchall()
 
             if rows:
                 total_eligible = sum(int(dict(r._mapping).get("eligible_count") or 0) for r in rows)

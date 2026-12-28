@@ -103,25 +103,44 @@ _AI_VIEW_DEFS = {
 
 
 def _ensure_ai_views():
+    """
+    Inspect database view state and create AI views only in dev/test when none exist.
+    In non-development environments, partial or missing AI reporting views fail fast.
+    """
     try:
-        if engine.dialect.name == "sqlite":
-            with engine.connect() as conn:
-                existing_views = {
-                    row[0]
-                    for row in conn.execute(
-                        models.text("SELECT name FROM sqlite_master WHERE type='view'")
-                    ).fetchall()
-                }
-            missing_views = {k: v for k, v in _AI_VIEW_DEFS.items() if k not in existing_views}
-            if not missing_views:
+        from sqlalchemy import inspect
+        import ai_service
+
+        expected_views = set(ai_service.ALLOWED_READ_VIEWS)
+        with engine.begin() as conn:
+            inspector = inspect(conn)
+            existing_views = set(inspector.get_view_names())
+            present = existing_views & expected_views
+            missing = expected_views - existing_views
+
+            if len(present) == len(expected_views):
                 return
-            with engine.begin() as conn:
-                for vname, vbody in missing_views.items():
-                    conn.execute(models.text(f"CREATE VIEW IF NOT EXISTS {vname} AS {vbody}"))
-        else:
-            with engine.begin() as conn:
-                for vname, vbody in _AI_VIEW_DEFS.items():
-                    conn.execute(models.text(f"CREATE OR REPLACE VIEW {vname} AS {vbody}"))
+            elif len(present) > 0 and len(missing) > 0:
+                raise RuntimeError(
+                    f"SCHEMA DRIFT ERROR: Database contains partial AI reporting views. "
+                    f"Present: {sorted(list(present))}, Missing: {sorted(list(missing))}. "
+                    f"Run 'alembic upgrade head' to reconcile schema."
+                )
+            else:
+                app_env = os.environ.get("APP_ENV", os.environ.get("ENVIRONMENT", "development")).strip().lower()
+                if app_env not in ("development", "dev", "test", "testing"):
+                    raise RuntimeError(
+                        "PRODUCTION SCHEMA ERROR: Database contains no AI reporting views. "
+                        "Automatic view fallback is forbidden in non-development environments. "
+                        "Operators must execute 'alembic upgrade head'."
+                    )
+                ddl_prefix = "CREATE VIEW IF NOT EXISTS" if engine.dialect.name == "sqlite" else "CREATE OR REPLACE VIEW"
+                for vname in expected_views:
+                    vbody = _AI_VIEW_DEFS.get(vname)
+                    if vbody:
+                        conn.execute(models.text(f"{ddl_prefix} {vname} AS {vbody}"))
+    except RuntimeError:
+        raise
     except Exception as exc:
         print(f"warning: could not create views: {exc}", flush=True)
 
@@ -624,7 +643,7 @@ def _get_or_create_faculty(db: Session, raw_name: str):
     if not names or not names[0] or names[0].lower() == "nan":
         return None
     primary = _normalize_faculty_name(names[0])
-    for f in db.query(models.Faculty).all():
+    for f in db.query(models.Faculty).filter(models.Faculty.active.is_(True)).all():
         if f.name in ("Unknown", "", None) and primary != "Unknown":
             f.name = primary
             db.commit()
@@ -646,7 +665,7 @@ def _get_or_create_faculty(db: Session, raw_name: str):
 def _class_from_filename(db: Session, filename: str):
     """Derive the class from workbook names like 'CI-1 IV.xlsx' / 'CI-2.xlsx' / 'CY VI.xlsx'."""
     clean_fn = re.sub(r"[^A-Za-z0-9]", "", (filename or "").upper())
-    for existing in db.query(models.Class).all():
+    for existing in db.query(models.Class).filter(models.Class.active.is_(True)).all():
         clean_name = re.sub(r"[^A-Za-z0-9]", "", existing.name.upper())
         if clean_name and (clean_name in clean_fn or clean_fn.startswith(clean_name)):
             sem_m = re.search(r"\b(II|III|IV|V|VI)\b", (filename or "").upper())
@@ -660,7 +679,11 @@ def _class_from_filename(db: Session, filename: str):
     year = {"II": 2, "III": 2, "IV": 2, "V": 3, "VI": 3}.get(roman, 2)
     name = f"{branch} {roman}" if roman else branch
     c = crud.get_class_by_name(db, name)
-    if not c:
+    if c and not c.active:
+        c.active = True
+        db.commit()
+        db.refresh(c)
+    elif not c:
         c = models.Class(name=name, branch=branch, year=year)
         db.add(c)
         db.commit()
@@ -669,19 +692,20 @@ def _class_from_filename(db: Session, filename: str):
 
 
 def get_non_attempted_exams_for_class(db: Session, class_id: int) -> list[models.MstExam]:
-    """Find all exams applicable to this class that have no recorded student attempts.
+    """Find all active exams applicable to this class that have no recorded student attempts.
     If no exams exist, initialize a default MST-1 exam."""
     attempted_exam_ids = {
         row[0] for row in (
             db.query(models.MstAttempt.mst_exam_id)
             .join(models.Student, models.MstAttempt.student_id == models.Student.id)
-            .filter(models.Student.class_id == class_id)
+            .filter(models.Student.class_id == class_id, models.Student.active.is_(True))
             .distinct()
             .all()
         )
     }
     candidate_exams = db.query(models.MstExam).filter(
-        or_(models.MstExam.class_id == class_id, models.MstExam.class_id.is_(None))
+        models.MstExam.active.is_(True),
+        or_(models.MstExam.class_id == class_id, models.MstExam.class_id.is_(None)),
     ).all()
     non_attempted = [e for e in candidate_exams if e.id not in attempted_exam_ids]
 
@@ -705,7 +729,7 @@ def get_non_attempted_exams_for_class(db: Session, class_id: int) -> list[models
 
 def _resolve_active_exam_id(db: Session) -> int:
     """Resolve the active MST exam without hardcoding ID 1 in production."""
-    exam = db.query(models.MstExam).order_by(models.MstExam.id.desc()).first()
+    exam = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).order_by(models.MstExam.id.desc()).first()
     if exam:
         return exam.id
     if is_production_env():
@@ -723,11 +747,10 @@ def _resolve_active_exam_id(db: Session) -> int:
 def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional[int] = None, batch_label: Optional[str] = None):
     """Import every per-subject sheet in the workbook."""
     if class_id:
-        cls = db.query(models.Class).filter_by(id=class_id).first()
+        cls = db.query(models.Class).filter(models.Class.id == class_id, models.Class.active.is_(True)).first()
         if not cls:
-            cls, semester = _class_from_filename(db, filename)
-        else:
-            _, semester = _class_from_filename(db, filename)
+            raise HTTPException(status_code=404, detail=f"Class with id {class_id} not found")
+        _, semester = _class_from_filename(db, filename)
     else:
         cls, semester = _class_from_filename(db, filename)
 
@@ -804,7 +827,7 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
         })
 
     # Auto-assign batches only for students who do not already have a batch number
-    all_class_students = db.query(models.Student).filter_by(class_id=cls.id).all()
+    all_class_students = db.query(models.Student).filter(models.Student.class_id == cls.id, models.Student.active.is_(True)).all()
     import re
     def natural_sort_key(s):
         return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s.roll_number or "")]
@@ -922,7 +945,7 @@ async def upload_attendance(
     # Infer target class from batch_label if not provided directly
     if target_class_id is None and batch_label:
         bl_upper = re.sub(r"[^A-Za-z0-9]", "", batch_label.upper())
-        for c in db.query(models.Class).all():
+        for c in db.query(models.Class).filter(models.Class.active.is_(True)).all():
             c_name_clean = re.sub(r"[^A-Za-z0-9]", "", c.name.upper())
             if c_name_clean and (c_name_clean in bl_upper or bl_upper.startswith(c_name_clean)):
                 target_class_id = c.id
@@ -931,7 +954,7 @@ async def upload_attendance(
     # Infer target class from filename if still not found
     if target_class_id is None:
         clean_fn = re.sub(r"[^A-Za-z0-9]", "", filename.upper())
-        for c in db.query(models.Class).all():
+        for c in db.query(models.Class).filter(models.Class.active.is_(True)).all():
             c_name_clean = re.sub(r"[^A-Za-z0-9]", "", c.name.upper())
             if c_name_clean and (c_name_clean in clean_fn or clean_fn.startswith(c_name_clean)):
                 target_class_id = c.id
@@ -970,7 +993,7 @@ async def upload_attendance(
             status_code=422,
             detail="class_id is required for flat attendance file upload",
         )
-    target_class = db.query(models.Class).filter_by(id=target_class_id).first()
+    target_class = db.query(models.Class).filter(models.Class.id == target_class_id, models.Class.active.is_(True)).first()
     if not target_class:
         raise HTTPException(status_code=404, detail=f"Class with id {target_class_id} not found")
 
@@ -1454,23 +1477,80 @@ class WriteConfirmRequest(BaseModel):
 @app.post("/ai/query")
 async def ai_query(
     req: AIMessageRequest,
-    user: models.User = Depends(require_permission("ai.read")),
     db: Session = Depends(get_db),
     read_db: Session = Depends(get_ai_db),
+    current_user: models.User = Depends(require_permission("ai.read")),
 ):
     """
     Route a natural language message to read / write-proposal / pdf path.
+    Enforces Layer 2 resource-level academic scope for FACULTY users.
     Returns { type, content }
     """
     import ai_service
+
+    permitted_classes: Optional[set[str]] = None
+    if current_user.role == FACULTY:
+        if not current_user.faculty_id:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"code": "FORBIDDEN", "message": "Access denied: User is not linked to an active faculty record."}},
+            )
+        fac_record = db.query(models.Faculty).filter(
+            models.Faculty.id == current_user.faculty_id,
+            models.Faculty.active.is_(True),
+        ).first()
+        if not fac_record:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"code": "FORBIDDEN", "message": "Access denied: User is not linked to an active faculty record."}},
+            )
+
+        assigned_class_ids = set()
+        tt_query = db.query(models.FacultyTimetable.class_id).outerjoin(
+            models.TimetableVersion,
+            models.FacultyTimetable.timetable_version_id == models.TimetableVersion.id,
+        ).filter(
+            models.FacultyTimetable.faculty_id == current_user.faculty_id,
+            (models.FacultyTimetable.timetable_version_id.is_(None)) | (models.TimetableVersion.active.is_(True)),
+        )
+        for (cid,) in tt_query.all():
+            if cid:
+                assigned_class_ids.add(cid)
+
+        permitted_classes = set()
+        if assigned_class_ids:
+            classes = db.query(models.Class.name).filter(
+                models.Class.id.in_(assigned_class_ids),
+                models.Class.active.is_(True),
+            ).all()
+            permitted_classes = {c[0] for c in classes}
+
+        all_db_classes = db.query(models.Class).filter(models.Class.active.is_(True)).all()
+        for c_obj in all_db_classes:
+            if re.search(rf"\b{re.escape(c_obj.name)}\b", req.message, re.IGNORECASE):
+                if c_obj.name not in permitted_classes:
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": {
+                                "code": "FORBIDDEN",
+                                "message": f"Access denied: Class '{c_obj.name}' is outside your assigned academic scope.",
+                            }
+                        },
+                    )
+
     try:
         result = await ai_service.handle_ai_message(
             req.message,
-            db,
+            db=db,
             read_db=read_db,
-            current_user=user,
+            scope_class_names=permitted_classes,
+            user_faculty_name=None,
+            current_user=current_user,
         )
         return result
+    except HTTPException:
+        raise
     except Exception as exc:
         print(f"ai_query error: {exc}", flush=True)
         raise HTTPException(
@@ -3267,7 +3347,7 @@ def faculty_status_for_exam(
 
     duties = db.query(models.InvigilationDuty).filter_by(mst_exam_id=exam.id).all()
     rooms = {r.id: r.room_number for r in db.query(models.Room).all()}
-    on_duty = {d.faculty_id: d for d in duties if d.faculty_id}
+    on_duty = {d.faculty_id: d for d in duties if d.faculty_id and d.status == "Assigned"}
     faculty = {f.id: f for f in db.query(models.Faculty).all()}
 
     out = []
@@ -3320,7 +3400,7 @@ def faculty_exam_grid(
     # duty lookup: {(exam_id, faculty_id): room_number}
     duty_lookup: dict[tuple, str] = {}
     for d in all_duties:
-        if d.faculty_id:
+        if d.faculty_id and d.status == "Assigned":
             duty_lookup[(d.mst_exam_id, d.faculty_id)] = rooms_map.get(d.room_id, "?")
 
     exam_rows = []

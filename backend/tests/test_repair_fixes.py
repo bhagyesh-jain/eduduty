@@ -114,3 +114,53 @@ def test_viewer_blocked_from_all_write_endpoints_and_dashboard_math(client, db):
     assert stats["active_duty"]["total"] == 1
     assert stats["active_duty"]["assigned"] == 1
     assert stats["active_duty"]["coverage_pct"] == 100.0
+
+
+def test_watcher_defect_regressions(client, db):
+    """Verify regressions fixed after Watcher audit: SQL schema prefix rejection, soft-deleted upload/exam handling, and Absent duty exclusion."""
+    import io
+    import pandas as pd
+    import pytest
+    import ai_service
+
+    admin = _auth_headers("SUPER_ADMIN")
+
+    # 1. Schema-qualified SQL must fail closed
+    with pytest.raises(ValueError, match="Schema-qualified table names are forbidden"):
+        ai_service._validate_read_sql('SELECT * FROM "main"."ai_eligibility_summary"')
+
+    # 2. Soft-deleted class cannot be targeted on upload, and soft-deleted exam is not picked up
+    cls_del = models.Class(name="DEL-CLASS", branch="CSIT", year=3, active=False)
+    db.add(cls_del)
+    ex_del = models.MstExam(label="MST-OLD", exam_date=datetime.date(2026, 10, 10), time_slot="10:00-12:00", active=False)
+    db.add(ex_del)
+    db.flush()
+
+    df = pd.DataFrame([{"Roll Number": "0827CI999001", "Name": "Ghost", "Total Classes": 20, "Attended": 18}])
+    buf = io.BytesIO()
+    df.to_excel(buf, index=False)
+    buf.seek(0)
+    up_res = client.post(
+        f"/upload-attendance?class_id={cls_del.id}",
+        files={"file": ("flat.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        headers=admin,
+    )
+    assert up_res.status_code == 404
+
+    # 3. Absent duty must not report faculty as 'On duty' in /mst/faculty-status or /mst/faculty-grid
+    fac = models.Faculty(name="Prof. Absent Duty", abbreviation="PAD", department="CSIT", active=True)
+    room = models.Room(room_number="LR-401", capacity=72, active=True)
+    ex = models.MstExam(label="MST-ABS", exam_date=datetime.date(2026, 12, 22), time_slot="11:00-13:00", active=True)
+    db.add_all([fac, room, ex])
+    db.flush()
+    db.add(models.InvigilationDuty(mst_exam_id=ex.id, room_id=room.id, faculty_id=fac.id, status="Absent"))
+    db.commit()
+
+    fstat = client.get(f"/mst/faculty-status?mst_exam_id={ex.id}", headers=admin).json()
+    row = next(r for r in fstat if r["faculty_id"] == fac.id)
+    assert row["status"] != "On duty"
+
+    fgrid = client.get("/mst/faculty-grid", headers=admin).json()
+    ex_row = next(e for e in fgrid["exams"] if e["exam_id"] == ex.id)
+    ex_cell = next(c for c in ex_row["faculty"] if c["faculty_id"] == fac.id)
+    assert ex_cell["status"] != "on_duty"

@@ -368,22 +368,26 @@ export default function RollCallPage() {
               />
             </div>
 
-            <Button variant="outline" size="sm" className="h-8" onClick={markAllPresent}>
-              <CheckCircle2 className="h-3.5 w-3.5 mr-1.5 text-emerald-500" />
-              All Present
-            </Button>
+            {canMarkAttendance && (
+              <>
+                <Button variant="outline" size="sm" className="h-8" onClick={markAllPresent}>
+                  <CheckCircle2 className="h-3.5 w-3.5 mr-1.5 text-emerald-500" />
+                  All Present
+                </Button>
 
-            {/* Main Submit Attendance Button */}
-            <Button
-              id="submit-attendance-btn"
-              size="sm"
-              className="h-8 ml-auto bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm px-4"
-              onClick={submitAttendance}
-              disabled={submitting || students.length === 0}
-            >
-              {submitting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-              {submitting ? "Submitting..." : `Submit Attendance (${counts.present + counts.absent}/${counts.total})`}
-            </Button>
+                {/* Main Submit Attendance Button */}
+                <Button
+                  id="submit-attendance-btn"
+                  size="sm"
+                  className="h-8 ml-auto bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm px-4"
+                  onClick={submitAttendance}
+                  disabled={submitting || students.length === 0}
+                >
+                  {submitting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                  {submitting ? "Submitting..." : `Submit Attendance (${counts.present + counts.absent}/${counts.total})`}
+                </Button>
+              </>
+            )}
           </div>
 
           {/* Error, Loading, Empty, or List */}

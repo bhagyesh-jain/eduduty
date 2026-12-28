@@ -1454,7 +1454,7 @@ export default function SeatingTrackerPage() {
                               .sort((a, b) =>
                                 a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true })
                               )
-                            const roomDuties = (dutiesByRoom[r.room_id] || []).filter((d) => d.faculty_name)
+                            const roomDuties = (dutiesByRoom[r.room_id] || []).filter((d) => d.status === "Assigned" && Boolean(d.faculty_name))
                             const cap = getRoomCapacity(r)
                             return (
                               <tr key={r.room_id} className="hover:bg-muted/30 transition-colors duration-150">
@@ -1528,7 +1528,7 @@ export default function SeatingTrackerPage() {
                     className="space-y-4"
                   >
                     {displayedRooms.map((room) => {
-                      const roomDuties = (dutiesByRoom[room.room_id] || []).filter((d) => d.faculty_name)
+                      const roomDuties = (dutiesByRoom[room.room_id] || []).filter((d) => d.status === "Assigned" && Boolean(d.faculty_name))
                       const cap = getRoomCapacity(room)
                       const occupied = getRoomOccupied(room)
                       const roomPct = cap > 0 ? Math.round((occupied / cap) * 100) : 0
