@@ -5,7 +5,12 @@ import datetime
 from decimal import Decimal
 
 def get_classes(db: Session):
-    return db.query(models.Class).all()
+    return (
+        db.query(models.Class)
+        .filter(models.Class.active.is_(True))
+        .order_by(models.Class.year, models.Class.name)
+        .all()
+    )
 
 def get_class_by_name(db: Session, name: str):
     return db.query(models.Class).filter(models.Class.name == name).first()

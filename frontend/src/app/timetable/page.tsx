@@ -14,10 +14,19 @@ import { useToast } from "@/components/ui/use-toast"
 import {
   RefreshCw, Search, CheckCircle, BookOpen, Shield, Clock,
   AlertCircle, CalendarDays, Plus, X, Save, Table2, UploadCloud,
-  ImageIcon, Edit2, Calendar,
+  ImageIcon, Edit2, Calendar, Eye,
 } from "lucide-react"
 import { apiFetch as rawApiFetch, apiFetchJson as apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
+import { can } from "@/lib/permissions"
+
+function defaultSemesterForYear(year?: number | null): string {
+  if (year === 1) return "I"
+  if (year === 2) return "III"
+  if (year === 3) return "V"
+  if (year === 4) return "VII"
+  return "III"
+}
 
 const DAYS = ["MON", "TUE", "WED", "THUR", "FRI"] as const
 const PERIODS = [
@@ -159,12 +168,18 @@ function UploadTimetableModal({
               setClassId(val)
               const cls = classes.find(c => String(c.id) === val)
               if (cls) {
-                if (cls.year === 3) setSemester("V")
-                else if (cls.year === 2) setSemester("III")
+                setSemester(defaultSemesterForYear(cls.year))
               }
             }}>
               <SelectTrigger>
-                <SelectValue placeholder="Auto-detect from image or select class..." />
+                <SelectValue placeholder="Auto-detect from image or select class...">
+                  {classId
+                    ? (() => {
+                        const c = classes.find(x => String(x.id) === classId)
+                        return c ? (c.name.includes("Yr") ? c.name : `${c.name} · Year ${c.year}`) : "Selected class"
+                      })()
+                    : "Auto-detect from image or select class..."}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {classes.map(c => (
@@ -312,9 +327,11 @@ function EditExamModal({
 function TimetableInputTab({
   refreshKey,
   onOpenUpload,
+  canEdit,
 }: {
   refreshKey: number
   onOpenUpload: () => void
+  canEdit: boolean
 }) {
   const { toast } = useToast()
   const { session: authSession, loading: authLoading } = useAuth()
@@ -329,6 +346,18 @@ function TimetableInputTab({
   const [draftSpan, setDraftSpan] = useState<number>(1)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [isDirty, setIsDirty] = useState(false)
+  const [pendingSwitch, setPendingSwitch] = useState<{ nextClassId?: number; nextSemester?: string } | null>(null)
+
+  useEffect(() => {
+    if (!isDirty) return
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ""
+    }
+    window.addEventListener("beforeunload", handler)
+    return () => window.removeEventListener("beforeunload", handler)
+  }, [isDirty])
 
   useEffect(() => {
     if (authLoading || !authSession) return
@@ -336,8 +365,15 @@ function TimetableInputTab({
     const cf = getCachedJson<FacultyMeta[]>("/faculty")
     if (cc) setClasses(cc)
     if (cf) setFaculty(cf)
-    apiFetch<ClassMeta[]>("/classes", { bypassCache: true }).then(setClasses).catch(() => {})
+    apiFetch<ClassMeta[]>("/classes", { bypassCache: true }).then((list) => {
+      setClasses(list)
+      if (classId === null && list.length > 0) {
+        setClassId(list[0].id)
+        setSemester(defaultSemesterForYear(list[0].year))
+      }
+    }).catch(() => {})
     apiFetch<FacultyMeta[]>("/faculty", { bypassCache: true }).then(setFaculty).catch(() => {})
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authLoading, authSession, refreshKey])
 
   useEffect(() => {
@@ -396,14 +432,14 @@ function TimetableInputTab({
   }, [authLoading, authSession, classId, semester, refreshKey])
 
   function openCell(day: string, periodIdx: number) {
-    if (!PERIODS[periodIdx].start) return
+    if (!canEdit || !PERIODS[periodIdx].start) return
     setEditing({ day, periodIdx })
     setDraft({ faculty_id: 0, subject_code: "", room: "", batch: "" })
     setDraftSpan(1)
   }
 
   function addEntryToCell() {
-    if (!editing || !draft.faculty_id || !draft.subject_code.trim()) {
+    if (!canEdit || !editing || !draft.faculty_id || !draft.subject_code.trim()) {
       toast({ title: "Incomplete entry", description: "Select a faculty and enter a subject code.", variant: "destructive" })
       return
     }
@@ -423,12 +459,36 @@ function TimetableInputTab({
       }
       return updated
     })
+    setIsDirty(true)
     setEditing(null)
   }
 
   function removeEntry(day: string, pidx: number, i: number) {
+    if (!canEdit) return
     const k = cellKey(day, pidx)
     setGrid(prev => ({ ...prev, [k]: prev[k].filter((_, j) => j !== i) }))
+    setIsDirty(true)
+  }
+
+  function applyContextSwitch(nextClassId?: number, nextSemester?: string) {
+    if (typeof nextClassId === "number") {
+      setClassId(nextClassId)
+      const cls = classes.find(c => c.id === nextClassId)
+      if (cls) setSemester(defaultSemesterForYear(cls.year))
+    }
+    if (typeof nextSemester === "string") {
+      setSemester(nextSemester)
+    }
+    setIsDirty(false)
+  }
+
+  function requestClassSwitch(cid: number) {
+    if (cid === classId) return
+    if (isDirty) {
+      setPendingSwitch({ nextClassId: cid })
+      return
+    }
+    applyContextSwitch(cid, undefined)
   }
 
   async function saveAll() {
@@ -468,6 +528,7 @@ function TimetableInputTab({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session, entries }),
       })
+      setIsDirty(false)
       toast({ title: `Saved ${entries.length} entries`, description: "Timetable committed atomically. Duty scheduler will use this data." })
     } catch (e) {
       toast({ title: "Save failed", description: (e as Error).message, variant: "destructive" })
@@ -483,20 +544,19 @@ function TimetableInputTab({
       <div className="flex flex-wrap items-end gap-3">
         <div className="space-y-1">
           <label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Class</label>
-          <Select onValueChange={v => {
-            const cid = Number(v)
-            setClassId(cid)
-            const cls = classes.find(c => c.id === cid)
-            if (cls) {
-              if (cls.year === 3 && (semester === "III" || semester === "IV" || !semester)) {
-                setSemester("V")
-              } else if (cls.year === 2 && (semester === "V" || semester === "VI" || !semester)) {
-                setSemester("III")
-              }
-            }
-          }}>
+          <Select
+            value={classId != null ? String(classId) : ""}
+            onValueChange={v => {
+              if (!v) return
+              requestClassSwitch(Number(v))
+            }}
+          >
             <SelectTrigger id="tt-class-select" className="w-56">
-              <SelectValue placeholder="Select class..." />
+              <SelectValue placeholder="Select class...">
+                {selectedClass
+                  ? (selectedClass.name.includes("Yr") ? selectedClass.name : `${selectedClass.name} · Yr ${selectedClass.year}`)
+                  : "Select class..."}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               {classes.map(c => (
@@ -509,22 +569,43 @@ function TimetableInputTab({
         </div>
         <div className="space-y-1">
           <label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Semester</label>
-          <Input id="tt-semester" className="w-24 h-9" value={semester} onChange={e => setSemester(e.target.value)} placeholder="e.g. III" />
+          <Input
+            id="tt-semester"
+            className="w-24 h-9"
+            value={semester}
+            disabled={!canEdit}
+            onChange={e => {
+              const val = e.target.value
+              if (isDirty) {
+                setPendingSwitch({ nextSemester: val })
+              } else {
+                setSemester(val)
+              }
+            }}
+            placeholder="e.g. III"
+          />
         </div>
         <div className="space-y-1">
           <label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Session</label>
-          <Input id="tt-session" className="w-44 h-9" value={session} onChange={e => setSession(e.target.value)} placeholder="e.g. Jul-Dec 2026" />
+          <Input id="tt-session" className="w-44 h-9" value={session} disabled={!canEdit} onChange={e => setSession(e.target.value)} placeholder="e.g. Jul-Dec 2026" />
         </div>
-        <div className="flex items-center gap-2 ml-auto">
-          <Button variant="outline" onClick={onOpenUpload} className="h-9 gap-1.5">
-            <UploadCloud className="h-3.5 w-3.5 text-primary" />
-            Upload Image
-          </Button>
-          <Button id="tt-save-btn" onClick={saveAll} disabled={saving || !classId} className="h-9 gap-2">
-            {saving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            Save Timetable
-          </Button>
-        </div>
+        {canEdit && (
+          <div className="flex items-center gap-2 ml-auto">
+            {isDirty && (
+              <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1">
+                Unsaved changes
+              </span>
+            )}
+            <Button variant="outline" onClick={onOpenUpload} className="h-9 gap-1.5">
+              <UploadCloud className="h-3.5 w-3.5 text-primary" />
+              Upload Image
+            </Button>
+            <Button id="tt-save-btn" onClick={saveAll} disabled={saving || !classId} className="h-9 gap-2">
+              {saving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              Save Timetable
+            </Button>
+          </div>
+        )}
       </div>
 
       {selectedClass && (
@@ -571,14 +652,18 @@ function TimetableInputTab({
                     return (
                       <td
                         key={idx}
-                        className="border-r last:border-r-0 px-1.5 py-1.5 align-top cursor-pointer hover:bg-accent/30 transition-colors min-w-[100px] group"
-                        onClick={() => openCell(day, idx)}
+                        className={`border-r last:border-r-0 px-1.5 py-1.5 align-top min-w-[100px] group ${canEdit ? "cursor-pointer hover:bg-accent/30 transition-colors" : ""}`}
+                        onClick={() => canEdit && openCell(day, idx)}
                         id={`tt-cell-${day}-${idx}`}
                       >
                         {entries.length === 0 ? (
-                          <span className="text-muted-foreground/40 group-hover:text-muted-foreground transition-colors flex items-center justify-center h-8">
-                            <Plus className="h-3 w-3" />
-                          </span>
+                          canEdit ? (
+                            <span className="text-muted-foreground/40 group-hover:text-muted-foreground transition-colors flex items-center justify-center h-8">
+                              <Plus className="h-3 w-3" />
+                            </span>
+                          ) : (
+                            <span className="flex items-center justify-center h-8 text-muted-foreground/30 text-[10px]">—</span>
+                          )
                         ) : (
                           <div className="space-y-1">
                             {entries.map((e, i) => (
@@ -591,13 +676,15 @@ function TimetableInputTab({
                                   <div className="text-muted-foreground truncate text-[10px]">{e.faculty_name ?? `ID:${e.faculty_id}`}</div>
                                   {e.room && <div className="text-muted-foreground/70 font-mono truncate text-[10px]">{e.room}</div>}
                                 </div>
-                                <button
-                                  className="opacity-0 group-hover/entry:opacity-100 text-destructive shrink-0 transition-opacity mt-0.5"
-                                  onClick={ev => { ev.stopPropagation(); removeEntry(day, idx, i) }}
-                                  aria-label="Remove entry"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
+                                {canEdit && (
+                                  <button
+                                    className="opacity-0 group-hover/entry:opacity-100 text-destructive shrink-0 transition-opacity mt-0.5"
+                                    onClick={ev => { ev.stopPropagation(); removeEntry(day, idx, i) }}
+                                    aria-label="Remove entry"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                )}
                               </div>
                             ))}
                           </div>
@@ -627,9 +714,16 @@ function TimetableInputTab({
           <div className="space-y-3 py-1">
             <div className="space-y-1">
               <label className="text-xs font-medium text-muted-foreground">Faculty *</label>
-              <Select onValueChange={v => setDraft(d => ({ ...d, faculty_id: Number(v) }))}>
+              <Select
+                value={draft.faculty_id ? String(draft.faculty_id) : ""}
+                onValueChange={v => setDraft(d => ({ ...d, faculty_id: Number(v) }))}
+              >
                 <SelectTrigger id="tt-dialog-faculty">
-                  <SelectValue placeholder="Select faculty..." />
+                  <SelectValue placeholder="Select faculty...">
+                    {draft.faculty_id
+                      ? (faculty.find(f => f.id === draft.faculty_id)?.name ?? "Selected faculty")
+                      : "Select faculty..."}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {faculty.map(f => (
@@ -682,7 +776,9 @@ function TimetableInputTab({
               <label className="text-xs font-medium text-muted-foreground">Spans N periods</label>
               <Select value={String(draftSpan)} onValueChange={v => setDraftSpan(Number(v))}>
                 <SelectTrigger id="tt-dialog-span">
-                  <SelectValue placeholder="1 period" />
+                  <SelectValue placeholder="1 period">
+                    {draftSpan === 1 ? "1 period (default)" : `${draftSpan} periods`}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="1">1 period (default)</SelectItem>
@@ -701,12 +797,40 @@ function TimetableInputTab({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Unsaved Timetable Changes Confirmation Dialog */}
+      <Dialog open={Boolean(pendingSwitch)} onOpenChange={(o) => !o && setPendingSwitch(null)}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-base">Unsaved timetable changes</DialogTitle>
+          </DialogHeader>
+          <p className="text-xs text-muted-foreground">
+            You have unsaved timetable edits in this sheet. Switching classes or semesters without saving will discard your edits.
+          </p>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setPendingSwitch(null)}>
+              Keep Editing
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                if (!pendingSwitch) return
+                applyContextSwitch(pendingSwitch.nextClassId, pendingSwitch.nextSemester)
+                setPendingSwitch(null)
+              }}
+            >
+              Discard &amp; Switch
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
 
 // Faculty Free-Busy Grid Tab
-function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
+function FreeBusyGridTab({ refreshKey, canEdit }: { refreshKey: number; canEdit: boolean }) {
   const [grid, setGrid]           = useState<GridData | null>(() => getCachedJson<GridData>("/mst/faculty-grid"))
   const [loading, setLoading]     = useState(() => !getCachedJson<GridData>("/mst/faculty-grid"))
   const [error, setError]         = useState<string | null>(null)
@@ -873,13 +997,15 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
                       {examSummary[exam.exam_id]?.teaching ?? 0} teaching
                     </span>
                   </div>
-                  <button
-                    onClick={() => setEditingExam(exam)}
-                    className="mt-1 inline-flex items-center gap-1 text-[10px] text-primary/80 hover:text-primary transition-colors hover:underline"
-                  >
-                    <Edit2 className="h-2.5 w-2.5" />
-                    {exam.exam_date ? "Edit Slot" : "Set Date & Slot"}
-                  </button>
+                  {canEdit && (
+                    <button
+                      onClick={() => setEditingExam(exam)}
+                      className="mt-1 inline-flex items-center gap-1 text-[10px] text-primary/80 hover:text-primary transition-colors hover:underline"
+                    >
+                      <Edit2 className="h-2.5 w-2.5" />
+                      {exam.exam_date ? "Edit Slot" : "Set Date & Slot"}
+                    </button>
+                  )}
                 </th>
               ))}
             </tr>
@@ -936,7 +1062,8 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
 }
 
 export default function TimetablePage() {
-  const { session, loading: authLoading } = useAuth()
+  const { session, loading: authLoading, role } = useAuth()
+  const canEditTimetable = can(role, "exam.update")
   const [uploadOpen, setUploadOpen] = useState(false)
   const [classes, setClasses] = useState<ClassMeta[]>(() => getCachedJson<ClassMeta[]>("/classes") ?? [])
   const [refreshKey, setRefreshKey] = useState(0)
@@ -952,26 +1079,38 @@ export default function TimetablePage() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="space-y-1">
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <CalendarDays className="h-6 w-6" />
-            Timetable
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
+              <CalendarDays className="h-6 w-6" />
+              Timetable
+            </h1>
+            {!canEditTimetable && (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                <Eye className="h-3.5 w-3.5" />
+                Read-only
+              </span>
+            )}
+          </div>
           <p className="text-sm text-muted-foreground">
             Manage class timetables, upload image sheets, and monitor faculty free/busy clashes for MST duty.
           </p>
         </div>
-        <Button onClick={() => setUploadOpen(true)} className="gap-2 shrink-0">
-          <UploadCloud className="h-4 w-4" />
-          Upload Timetable Image
-        </Button>
+        {canEditTimetable && (
+          <Button onClick={() => setUploadOpen(true)} className="gap-2 shrink-0">
+            <UploadCloud className="h-4 w-4" />
+            Upload Timetable Image
+          </Button>
+        )}
       </div>
 
-      <UploadTimetableModal
-        open={uploadOpen}
-        onOpenChange={setUploadOpen}
-        classes={classes}
-        onSuccess={() => setRefreshKey(k => k + 1)}
-      />
+      {canEditTimetable && (
+        <UploadTimetableModal
+          open={uploadOpen}
+          onOpenChange={setUploadOpen}
+          classes={classes}
+          onSuccess={() => setRefreshKey(k => k + 1)}
+        />
+      )}
 
       <Tabs defaultValue="input" className="space-y-5">
         <TabsList className="grid w-full max-w-xs grid-cols-2">
@@ -984,11 +1123,11 @@ export default function TimetablePage() {
         </TabsList>
 
         <TabsContent value="input">
-          <TimetableInputTab refreshKey={refreshKey} onOpenUpload={() => setUploadOpen(true)} />
+          <TimetableInputTab refreshKey={refreshKey} canEdit={canEditTimetable} onOpenUpload={() => setUploadOpen(true)} />
         </TabsContent>
 
         <TabsContent value="grid">
-          <FreeBusyGridTab refreshKey={refreshKey} />
+          <FreeBusyGridTab refreshKey={refreshKey} canEdit={canEditTimetable} />
         </TabsContent>
       </Tabs>
     </div>

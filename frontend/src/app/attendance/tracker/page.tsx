@@ -757,6 +757,7 @@ export default function SeatingTrackerPage() {
       const e = await api<Exam[]>("/mst/exams")
       setExams(e)
       setExamId(created.id)
+      setNewExam({ label: "", exam_date: "", time_slot: "09:30-12:30", class_id: "" })
       toast({
         title: "Exam scheduled",
         description: `${created.label} (${newExam.exam_date} ${newExam.time_slot}) is ready.`,
@@ -771,13 +772,18 @@ export default function SeatingTrackerPage() {
 
   async function addRoom() {
     if (!newRoom.room_number.trim()) return
+    const capVal = Number(newRoom.capacity)
+    if (!Number.isFinite(capVal) || capVal <= 0) {
+      toast({ title: "Invalid room capacity", description: "Capacity must be greater than 0.", variant: "destructive" })
+      return
+    }
     try {
       await api("/rooms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           room_number: newRoom.room_number.trim(),
-          capacity: Number(newRoom.capacity) || 60,
+          capacity: capVal,
         }),
       })
       const updatedRooms = await api<Room[]>("/rooms")
@@ -2324,7 +2330,13 @@ export default function SeatingTrackerPage() {
         {/* ── Setup Rooms & Exams Modal ────────────────────────────────────── */}
         <AnimatedModal
           open={showSetupModal}
-          onOpenChange={setShowSetupModal}
+          onOpenChange={(open) => {
+            setShowSetupModal(open)
+            if (open) {
+              setNewRoom({ room_number: "", capacity: "60" })
+              setNewExam({ label: "", exam_date: "", time_slot: "09:30-12:30", class_id: "" })
+            }
+          }}
           title={
             <span className="flex items-center gap-2">
               <Building2 className="h-4 w-4 text-primary" />
@@ -2345,6 +2357,7 @@ export default function SeatingTrackerPage() {
                 />
                 <Input
                   type="number"
+                  min={1}
                   placeholder="60"
                   value={newRoom.capacity}
                   onChange={(e) => setNewRoom({ ...newRoom, capacity: e.target.value })}
@@ -2378,7 +2391,11 @@ export default function SeatingTrackerPage() {
                     onValueChange={(v) => setNewExam({ ...newExam, class_id: v ?? "" })}
                   >
                     <SelectTrigger className="h-8 text-xs">
-                      <SelectValue placeholder="Select class" />
+                      <SelectValue placeholder="Select class">
+                        {newExam.class_id
+                          ? (classes.find((c) => String(c.id) === newExam.class_id)?.name ?? "Selected class")
+                          : "Select class"}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {classes.map((c) => (

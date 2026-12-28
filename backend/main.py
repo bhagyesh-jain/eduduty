@@ -1179,6 +1179,8 @@ def dashboard_stats(
     else:
         latest_elig_exam_id = (
             db.query(models.MstEligibility.mst_exam_id)
+            .join(models.MstExam, models.MstEligibility.mst_exam_id == models.MstExam.id)
+            .filter(models.MstExam.active.is_(True))
             .order_by(models.MstEligibility.mst_exam_id.desc())
             .limit(1)
             .scalar()
@@ -1186,20 +1188,32 @@ def dashboard_stats(
         if latest_elig_exam_id:
             exam = db.query(models.MstExam).filter_by(id=latest_elig_exam_id).first()
         else:
-            exam = db.query(models.MstExam).order_by(models.MstExam.id.desc()).first()
+            exam = (
+                db.query(models.MstExam)
+                .filter(models.MstExam.active.is_(True))
+                .order_by(models.MstExam.id.desc())
+                .first()
+            )
 
     exam_label = exam.label if exam else "No Active Exam"
 
-    students = db.query(models.Student).all()
-    classes = {c.id: c for c in db.query(models.Class).all()}
+    students = db.query(models.Student).filter(models.Student.active.is_(True)).all()
+    classes = {
+        c.id: c
+        for c in db.query(models.Class).filter(models.Class.active.is_(True)).all()
+    }
     elig_rows = db.query(models.MstEligibility).filter_by(mst_exam_id=exam.id).all() if exam else []
     elig_by_student = {e.student_id: e for e in elig_rows}
 
     total = len(students)
-    n_eligible = sum(1 for e in elig_rows if e.status == "Eligible")
-    n_borderline = sum(1 for e in elig_rows if e.status == "Borderline")
-    n_ineligible = sum(1 for e in elig_rows if e.status == "Not eligible")
-    n_overrides = sum(1 for e in elig_rows if e.override)
+    n_eligible = sum(1 for s in students if (elig_by_student.get(s.id) and elig_by_student[s.id].status == "Eligible"))
+    n_borderline = sum(1 for s in students if (elig_by_student.get(s.id) and elig_by_student[s.id].status == "Borderline"))
+    n_ineligible = sum(1 for s in students if (elig_by_student.get(s.id) and elig_by_student[s.id].status == "Not eligible"))
+    n_overrides = sum(1 for s in students if (elig_by_student.get(s.id) and elig_by_student[s.id].override))
+    n_unassessed = max(0, total - (n_eligible + n_borderline + n_ineligible))
+
+    def _pct(val: int) -> float:
+        return round(val / total * 100, 1) if total else 0.0
 
     per_class: dict[str, dict] = {}
     for c in classes.values():
@@ -1303,15 +1317,20 @@ def dashboard_stats(
         else []
     )
     n_duties_assigned = sum(1 for (d_status,) in duties_q if d_status == "Assigned")
-    n_duties_unfilled = sum(1 for (d_status,) in duties_q if d_status == "Unfilled")
+    n_duties_unfilled = len(duties_q) - n_duties_assigned
+    duty_cov_pct = round(n_duties_assigned / len(duties_q) * 100, 1) if duties_q else 0.0
 
     return {
         "exam_label": exam_label,
         "total_students": total,
         "eligible": n_eligible,
-        "eligible_pct": round(n_eligible / total * 100, 1) if total else 0,
+        "eligible_pct": _pct(n_eligible),
         "borderline": n_borderline,
+        "borderline_pct": _pct(n_borderline),
         "ineligible": n_ineligible,
+        "ineligible_pct": _pct(n_ineligible),
+        "unassessed_count": n_unassessed,
+        "unassessed_pct": _pct(n_unassessed),
         "overrides": n_overrides,
         "per_class": sorted(per_class.values(), key=lambda b: b["class"]),
         "timetable": {
@@ -1323,6 +1342,7 @@ def dashboard_stats(
             "total": len(duties_q),
             "assigned": n_duties_assigned,
             "unfilled": n_duties_unfilled,
+            "coverage_pct": duty_cov_pct,
         },
         "recent_activity": activity,
     }
@@ -1663,24 +1683,47 @@ def list_classes(
 ):
     return crud.get_classes(db)
 
+def _faculty_to_dict(f: models.Faculty) -> dict:
+    return {
+        "id": f.id,
+        "name": f.name,
+        "abbreviation": f.abbreviation,
+        "department": f.department,
+        "exempt_from_duty": bool(f.exempt_from_duty or crud.is_faculty_exempt(f)),
+        "exempt_reason": f.exempt_reason,
+        "max_duties_per_day": f.max_duties_per_day,
+    }
+
+
+def _exam_to_out(exam: models.MstExam, cls: models.Class | None) -> schemas.MstExamOut:
+    cls_name = cls.name if cls else "All Classes"
+    year = cls.year if cls else None
+    cls_label = f"{cls.name} (Yr {cls.year})" if (cls and "Yr" not in cls.name and cls.year) else (cls.name if cls else "All Classes")
+    display_name = f"{exam.label} · {cls_label}"
+    return schemas.MstExamOut(
+        id=exam.id,
+        label=exam.label,
+        exam_date=exam.exam_date,
+        time_slot=exam.time_slot,
+        class_id=exam.class_id,
+        class_name=cls_name,
+        year=year,
+        display_name=display_name,
+    )
+
+
 @app.get("/faculty")
 def list_faculty(
     user: models.User = Depends(require_permission("faculty.read")),
     db: Session = Depends(get_db)
 ):
-    rows = db.query(models.Faculty).all()
-    return [
-        {
-            "id": f.id,
-            "name": f.name,
-            "abbreviation": f.abbreviation,
-            "department": f.department,
-            "exempt_from_duty": f.exempt_from_duty,
-            "exempt_reason": f.exempt_reason,
-            "max_duties_per_day": f.max_duties_per_day,
-        }
-        for f in rows
-    ]
+    rows = (
+        db.query(models.Faculty)
+        .filter(models.Faculty.active.is_(True))
+        .order_by(models.Faculty.name)
+        .all()
+    )
+    return [_faculty_to_dict(f) for f in rows]
 
 
 class FacultyCreate(BaseModel):
@@ -1707,20 +1750,38 @@ def create_faculty(
     user: models.User = Depends(require_permission("faculty.manage")),
     db: Session = Depends(get_db)
 ):
+    clean_name = (req.name or "").strip()
+    if not clean_name:
+        raise HTTPException(status_code=422, detail="Faculty name is required.")
+    if req.max_duties_per_day < 0 or req.max_duties_per_day > 10:
+        raise HTTPException(status_code=422, detail="max_duties_per_day must be between 0 and 10.")
+
+    clean_abbr = req.abbreviation.strip().upper() if req.abbreviation and req.abbreviation.strip() else None
+    if clean_abbr:
+        dup_abbr = db.query(models.Faculty).filter(
+            models.Faculty.abbreviation == clean_abbr,
+            models.Faculty.active.is_(True),
+        ).first()
+        if dup_abbr:
+            raise HTTPException(status_code=409, detail=f"Faculty abbreviation '{clean_abbr}' already exists.")
+
     f = models.Faculty(
-        name=req.name,
-        abbreviation=req.abbreviation,
-        department=req.department,
+        name=clean_name,
+        abbreviation=clean_abbr,
+        department=req.department.strip() if req.department and req.department.strip() else None,
         exempt_from_duty=req.exempt_from_duty,
-        exempt_reason=req.exempt_reason,
+        exempt_reason=req.exempt_reason.strip() if req.exempt_reason and req.exempt_reason.strip() else None,
         max_duties_per_day=req.max_duties_per_day,
+        active=True,
     )
+    if crud.is_faculty_exempt(f):
+        f.exempt_from_duty = True
+        if not f.exempt_reason:
+            f.exempt_reason = "Exempt leadership / senior faculty (HOD policy)"
     db.add(f)
     db.commit()
     db.refresh(f)
-    return {"id": f.id, "name": f.name, "abbreviation": f.abbreviation,
-            "department": f.department, "exempt_from_duty": f.exempt_from_duty,
-            "exempt_reason": f.exempt_reason, "max_duties_per_day": f.max_duties_per_day}
+    return _faculty_to_dict(f)
 
 
 @app.patch("/faculty/{faculty_id}")
@@ -1731,25 +1792,61 @@ def update_faculty(
     db: Session = Depends(get_db)
 ):
     f = db.query(models.Faculty).filter_by(id=faculty_id).first()
-    if not f:
+    if not f or not getattr(f, "active", True):
         raise HTTPException(status_code=404, detail="Faculty not found")
     if req.name is not None:
-        f.name = req.name
+        if not req.name.strip():
+            raise HTTPException(status_code=422, detail="Faculty name cannot be empty.")
+        f.name = req.name.strip()
     if req.abbreviation is not None:
-        f.abbreviation = req.abbreviation
+        clean_abbr = req.abbreviation.strip().upper() or None
+        if clean_abbr:
+            dup = db.query(models.Faculty).filter(
+                models.Faculty.abbreviation == clean_abbr,
+                models.Faculty.id != faculty_id,
+                models.Faculty.active.is_(True),
+            ).first()
+            if dup:
+                raise HTTPException(status_code=409, detail=f"Faculty abbreviation '{clean_abbr}' already exists.")
+        f.abbreviation = clean_abbr
     if req.department is not None:
-        f.department = req.department
+        f.department = req.department.strip() or None
     if req.exempt_from_duty is not None:
         f.exempt_from_duty = req.exempt_from_duty
     if req.exempt_reason is not None:
-        f.exempt_reason = req.exempt_reason
+        f.exempt_reason = req.exempt_reason.strip() or None
     if req.max_duties_per_day is not None:
+        if req.max_duties_per_day < 0 or req.max_duties_per_day > 10:
+            raise HTTPException(status_code=422, detail="max_duties_per_day must be between 0 and 10.")
         f.max_duties_per_day = req.max_duties_per_day
+    if crud.is_faculty_exempt(f):
+        f.exempt_from_duty = True
     db.commit()
     db.refresh(f)
-    return {"id": f.id, "name": f.name, "abbreviation": f.abbreviation,
-            "department": f.department, "exempt_from_duty": f.exempt_from_duty,
-            "exempt_reason": f.exempt_reason, "max_duties_per_day": f.max_duties_per_day}
+    return _faculty_to_dict(f)
+
+
+@app.delete("/faculty/{faculty_id}")
+def delete_faculty(
+    faculty_id: int,
+    user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    f = db.query(models.Faculty).filter_by(id=faculty_id).first()
+    if not f or not getattr(f, "active", True):
+        raise HTTPException(status_code=404, detail="Faculty not found")
+    f.active = False
+    db.add(models.AuditLog(
+        table_name="faculty",
+        record_id=f.id,
+        field_changed="active",
+        old_value="True",
+        new_value="False",
+        changed_by=user.id,
+        reason=f"Soft-deleted faculty {f.name}",
+    ))
+    db.commit()
+    return {"ok": True, "id": faculty_id}
 
 
 class ClassCreate(BaseModel):
@@ -1765,11 +1862,96 @@ def create_class(
     user: models.User = Depends(require_permission("faculty.manage")),
     db: Session = Depends(get_db)
 ):
-    c = models.Class(name=req.name, branch=req.branch, year=req.year, section=req.section)
+    clean_name = (req.name or "").strip()
+    clean_branch = (req.branch or "").strip()
+    if not clean_name:
+        raise HTTPException(status_code=422, detail="Class name is required.")
+    if not clean_branch:
+        raise HTTPException(status_code=422, detail="Class branch is required.")
+    if req.year < 1 or req.year > 4:
+        raise HTTPException(status_code=422, detail="Academic year must be between 1 and 4.")
+
+    dup = db.query(models.Class).filter(models.Class.name == clean_name).first()
+    if dup:
+        if getattr(dup, "active", True):
+            raise HTTPException(status_code=409, detail=f"Class '{clean_name}' already exists.")
+        # Restore archived class with updated attributes
+        dup.branch = clean_branch
+        dup.year = req.year
+        dup.section = req.section.strip() if req.section and req.section.strip() else None
+        dup.active = True
+        db.commit()
+        db.refresh(dup)
+        return dup
+
+    c = models.Class(
+        name=clean_name,
+        branch=clean_branch,
+        year=req.year,
+        section=req.section.strip() if req.section and req.section.strip() else None,
+        active=True,
+    )
     db.add(c)
     db.commit()
     db.refresh(c)
     return c
+
+
+@app.patch("/classes/{class_id}", response_model=schemas.ClassOut)
+def update_class(
+    class_id: int,
+    req: schemas.ClassUpdate,
+    user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    c = db.query(models.Class).filter_by(id=class_id).first()
+    if not c or not getattr(c, "active", True):
+        raise HTTPException(status_code=404, detail="Class not found")
+    if req.name is not None:
+        clean_name = req.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=422, detail="Class name cannot be empty.")
+        dup = db.query(models.Class).filter(models.Class.name == clean_name, models.Class.id != class_id).first()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"Class '{clean_name}' already exists.")
+        c.name = clean_name
+    if req.branch is not None:
+        clean_branch = req.branch.strip()
+        if not clean_branch:
+            raise HTTPException(status_code=422, detail="Branch cannot be empty.")
+        c.branch = clean_branch
+    if req.year is not None:
+        if req.year < 1 or req.year > 4:
+            raise HTTPException(status_code=422, detail="Academic year must be between 1 and 4.")
+        c.year = req.year
+    if req.section is not None:
+        c.section = req.section.strip() or None
+    db.commit()
+    db.refresh(c)
+    return c
+
+
+@app.delete("/classes/{class_id}")
+def delete_class(
+    class_id: int,
+    user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    c = db.query(models.Class).filter_by(id=class_id).first()
+    if not c or not getattr(c, "active", True):
+        raise HTTPException(status_code=404, detail="Class not found")
+    c.active = False
+    db.add(models.AuditLog(
+        table_name="classes",
+        record_id=c.id,
+        field_changed="active",
+        old_value="True",
+        new_value="False",
+        changed_by=user.id,
+        reason=f"Soft-deleted class {c.name}",
+    ))
+    db.commit()
+    return {"ok": True, "id": class_id}
 
 
 
@@ -1823,26 +2005,14 @@ def list_mst_exams(
     user: models.User = Depends(require_permission("exam.read")),
     db: Session = Depends(get_db)
 ):
-    exams = db.query(models.MstExam).order_by(models.MstExam.id.asc()).all()
+    exams = (
+        db.query(models.MstExam)
+        .filter(models.MstExam.active.is_(True))
+        .order_by(models.MstExam.id.asc())
+        .all()
+    )
     classes_map = {c.id: c for c in db.query(models.Class).all()}
-    results = []
-    for e in exams:
-        cls = classes_map.get(e.class_id) if e.class_id else None
-        cls_name = cls.name if cls else "All Classes"
-        year = cls.year if cls else None
-        cls_label = f"{cls.name} (Yr {cls.year})" if (cls and "Yr" not in cls.name and cls.year) else (cls.name if cls else "All Classes")
-        display_name = f"{e.label} · {cls_label}"
-        results.append(schemas.MstExamOut(
-            id=e.id,
-            label=e.label,
-            exam_date=e.exam_date,
-            time_slot=e.time_slot,
-            class_id=e.class_id,
-            class_name=cls_name,
-            year=year,
-            display_name=display_name
-        ))
-    return results
+    return [_exam_to_out(e, classes_map.get(e.class_id) if e.class_id else None) for e in exams]
 
 
 @app.post("/mst/exams", response_model=schemas.MstExamOut)
@@ -1868,27 +2038,21 @@ def create_mst_exam(
             status_code=400,
             detail="Class selection is a mandatory constraint. Please select a specific class (CI-1, CI-2, CY)."
         )
+    cls = db.query(models.Class).filter_by(id=req.class_id).first()
+    if not cls or not getattr(cls, "active", True):
+        raise HTTPException(status_code=404, detail="Selected class not found.")
 
-    exam = models.MstExam(label=req.label.strip(), exam_date=req.exam_date,
-                          time_slot=req.time_slot.strip(), class_id=req.class_id)
+    exam = models.MstExam(
+        label=req.label.strip(),
+        exam_date=req.exam_date,
+        time_slot=req.time_slot.strip(),
+        class_id=req.class_id,
+        active=True,
+    )
     db.add(exam)
     db.commit()
     db.refresh(exam)
-    cls = db.query(models.Class).filter_by(id=exam.class_id).first() if exam.class_id else None
-    cls_name = cls.name if cls else "All Classes"
-    year = cls.year if cls else None
-    cls_label = f"{cls.name} (Yr {cls.year})" if (cls and "Yr" not in cls.name and cls.year) else (cls.name if cls else "All Classes")
-    display_name = f"{exam.label} · {cls_label}"
-    return schemas.MstExamOut(
-        id=exam.id,
-        label=exam.label,
-        exam_date=exam.exam_date,
-        time_slot=exam.time_slot,
-        class_id=exam.class_id,
-        class_name=cls_name,
-        year=year,
-        display_name=display_name
-    )
+    return _exam_to_out(exam, cls)
 
 
 @app.get("/rooms", response_model=list[schemas.RoomOut])
@@ -1896,7 +2060,12 @@ def list_rooms(
     user: models.User = Depends(require_permission("seating.read")),
     db: Session = Depends(get_db)
 ):
-    return db.query(models.Room).order_by(models.Room.room_number).all()
+    return (
+        db.query(models.Room)
+        .filter(models.Room.active.is_(True))
+        .order_by(models.Room.room_number)
+        .all()
+    )
 
 
 @app.post("/rooms", response_model=schemas.RoomOut)
@@ -1905,11 +2074,77 @@ def create_room(
     user: models.User = Depends(require_permission("seating.manage")),
     db: Session = Depends(get_db)
 ):
-    room = models.Room(room_number=req.room_number, capacity=req.capacity)
+    clean_num = (req.room_number or "").strip()
+    if not clean_num:
+        raise HTTPException(status_code=422, detail="Room number is required.")
+    if req.capacity is not None and req.capacity <= 0:
+        raise HTTPException(status_code=422, detail="Room capacity must be a positive number (> 0).")
+
+    dup = db.query(models.Room).filter(models.Room.room_number == clean_num).first()
+    if dup:
+        if getattr(dup, "active", True):
+            raise HTTPException(status_code=409, detail=f"Room '{clean_num}' already exists.")
+        dup.capacity = req.capacity
+        dup.active = True
+        db.commit()
+        db.refresh(dup)
+        return dup
+
+    room = models.Room(room_number=clean_num, capacity=req.capacity, active=True)
     db.add(room)
     db.commit()
     db.refresh(room)
     return room
+
+
+@app.patch("/rooms/{room_id}", response_model=schemas.RoomOut)
+def update_room(
+    room_id: int,
+    req: schemas.RoomUpdate,
+    user: models.User = Depends(require_permission("seating.manage")),
+    db: Session = Depends(get_db),
+):
+    room = db.query(models.Room).filter_by(id=room_id).first()
+    if not room or not getattr(room, "active", True):
+        raise HTTPException(status_code=404, detail="Room not found")
+    if req.room_number is not None:
+        clean_num = req.room_number.strip()
+        if not clean_num:
+            raise HTTPException(status_code=422, detail="Room number cannot be empty.")
+        dup = db.query(models.Room).filter(models.Room.room_number == clean_num, models.Room.id != room_id).first()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"Room '{clean_num}' already exists.")
+        room.room_number = clean_num
+    if req.capacity is not None:
+        if req.capacity <= 0:
+            raise HTTPException(status_code=422, detail="Room capacity must be a positive number (> 0).")
+        room.capacity = req.capacity
+    db.commit()
+    db.refresh(room)
+    return room
+
+
+@app.delete("/rooms/{room_id}")
+def delete_room(
+    room_id: int,
+    user: models.User = Depends(require_permission("seating.manage")),
+    db: Session = Depends(get_db),
+):
+    room = db.query(models.Room).filter_by(id=room_id).first()
+    if not room or not getattr(room, "active", True):
+        raise HTTPException(status_code=404, detail="Room not found")
+    room.active = False
+    db.add(models.AuditLog(
+        table_name="rooms",
+        record_id=room.id,
+        field_changed="active",
+        old_value="True",
+        new_value="False",
+        changed_by=user.id,
+        reason=f"Soft-deleted room {room.room_number}",
+    ))
+    db.commit()
+    return {"ok": True, "id": room_id}
 
 
 def _collect_eligible_students_for_exam(
@@ -3568,7 +3803,7 @@ class MstExamUpdate(BaseModel):
     time_slot: Optional[str] = None
     class_id: Optional[int] = None
 
-@app.patch("/mst/exams/{exam_id}")
+@app.patch("/mst/exams/{exam_id}", response_model=schemas.MstExamOut)
 def update_mst_exam(
     exam_id: int,
     req: MstExamUpdate,
@@ -3576,25 +3811,50 @@ def update_mst_exam(
     db: Session = Depends(get_db)
 ):
     exam = db.query(models.MstExam).filter_by(id=exam_id).first()
-    if not exam:
+    if not exam or not getattr(exam, "active", True):
         raise HTTPException(status_code=404, detail="Exam not found")
     if req.label is not None:
-        exam.label = req.label
+        if not req.label.strip():
+            raise HTTPException(status_code=422, detail="Exam label cannot be empty.")
+        exam.label = req.label.strip()
     if req.exam_date is not None:
         exam.exam_date = req.exam_date
     if req.time_slot is not None:
-        exam.time_slot = req.time_slot
+        if not req.time_slot.strip():
+            raise HTTPException(status_code=422, detail="Time slot cannot be empty.")
+        exam.time_slot = req.time_slot.strip()
     if req.class_id is not None:
+        cls = db.query(models.Class).filter_by(id=req.class_id).first()
+        if not cls or not getattr(cls, "active", True):
+            raise HTTPException(status_code=404, detail="Selected class not found.")
         exam.class_id = req.class_id
     db.commit()
     db.refresh(exam)
-    return {
-        "id": exam.id,
-        "label": exam.label,
-        "exam_date": exam.exam_date.isoformat() if exam.exam_date else None,
-        "time_slot": exam.time_slot,
-        "class_id": exam.class_id,
-    }
+    cls = db.query(models.Class).filter_by(id=exam.class_id).first() if exam.class_id else None
+    return _exam_to_out(exam, cls)
+
+
+@app.delete("/mst/exams/{exam_id}")
+def delete_mst_exam(
+    exam_id: int,
+    user: models.User = Depends(require_permission("exam.create")),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(models.MstExam).filter_by(id=exam_id).first()
+    if not exam or not getattr(exam, "active", True):
+        raise HTTPException(status_code=404, detail="Exam not found")
+    exam.active = False
+    db.add(models.AuditLog(
+        table_name="mst_exams",
+        record_id=exam.id,
+        field_changed="active",
+        old_value="True",
+        new_value="False",
+        changed_by=user.id,
+        reason=f"Soft-deleted exam {exam.label}",
+    ))
+    db.commit()
+    return {"ok": True, "id": exam_id}
 
 
 

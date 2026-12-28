@@ -177,8 +177,18 @@ class MstExamOut(BaseModel):
     class Config:
         from_attributes = True
 
+class ClassUpdate(BaseModel):
+    name: Optional[str] = None
+    branch: Optional[str] = None
+    year: Optional[int] = None
+    section: Optional[str] = None
+
 class RoomCreate(BaseModel):
     room_number: str
+    capacity: Optional[int] = None
+
+class RoomUpdate(BaseModel):
+    room_number: Optional[str] = None
     capacity: Optional[int] = None
 
 class RoomOut(BaseModel):
