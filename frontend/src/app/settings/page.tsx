@@ -16,7 +16,7 @@ import {
 import { useToast } from "@/components/ui/use-toast"
 import {
   Settings, Database, Server, RefreshCw, CheckCircle, XCircle,
-  Users, ShieldOff, Pencil, Plus, Trash2, Building2, Calendar, Lock, Loader2,
+  Users, ShieldOff, Pencil, Plus, Trash2, Building2, Calendar, Lock, Loader2, KeyRound,
 } from 'lucide-react'
 import { apiFetch, apiFetchJson, getApiErrorMessage, getCachedJson, onApiMutated } from '@/lib/api'
 import { useAuth } from '@/lib/auth/context'
@@ -1430,6 +1430,337 @@ function SystemTab() {
   )
 }
 
+type UserAccountRow = {
+  id: number
+  email: string | null
+  name: string
+  role: string
+  faculty_id: number | null
+  faculty_name: string | null
+  supabase_uid: string | null
+  linked_status: 'active' | 'pending' | string
+}
+
+const ROLE_OPTIONS = [
+  'FACULTY',
+  'INVIGILATOR',
+  'EXAM_COORDINATOR',
+  'VIEWER',
+  'ADMIN',
+  'SUPER_ADMIN',
+] as const
+
+// ── Faculty Logins & Access Assignment Tab ────────────────────────────────────
+function LoginsTab({
+  canManage,
+  currentRole,
+}: {
+  canManage: boolean
+  currentRole: string | null | undefined
+}) {
+  const { toast } = useToast()
+  const [users, setUsers] = useState<UserAccountRow[]>([])
+  const [faculty, setFaculty] = useState<FacultyRow[]>([])
+  const [loading, setLoading] = useState(true)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [editingUser, setEditingUser] = useState<UserAccountRow | null>(null)
+  const [email, setEmail] = useState('')
+  const [name, setName] = useState('')
+  const [assignRole, setAssignRole] = useState<string>('FACULTY')
+  const [facultyId, setFacultyId] = useState<string>('')
+  const [saving, setSaving] = useState(false)
+
+  const loadData = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [uRes, fRes] = await Promise.all([
+        apiFetch('/users', { bypassCache: true }),
+        apiFetch('/faculty', { bypassCache: true }),
+      ])
+      if (uRes.ok) {
+        const uData = await uRes.json()
+        setUsers(Array.isArray(uData) ? uData : [])
+      }
+      if (fRes.ok) {
+        const fData = await fRes.json()
+        setFaculty(Array.isArray(fData) ? fData : [])
+      }
+    } catch {
+      toast({ title: 'Could not load logins', variant: 'destructive' })
+    } finally {
+      setLoading(false)
+    }
+  }, [toast])
+
+  useEffect(() => {
+    void loadData()
+  }, [loadData])
+
+  function openAssignModal(presetFaculty?: FacultyRow) {
+    setEditingUser(null)
+    setEmail('')
+    setName(presetFaculty?.name ?? '')
+    setAssignRole('FACULTY')
+    setFacultyId(presetFaculty ? String(presetFaculty.id) : '')
+    setModalOpen(true)
+  }
+
+  function openEditModal(u: UserAccountRow) {
+    setEditingUser(u)
+    setEmail(u.email ?? '')
+    setName(u.name ?? '')
+    setAssignRole(u.role)
+    setFacultyId(u.faculty_id != null ? String(u.faculty_id) : '')
+    setModalOpen(true)
+  }
+
+  async function saveLoginAssignment() {
+    if (!editingUser && !email.trim()) {
+      toast({ title: 'Email required', description: 'Enter the faculty account email.', variant: 'destructive' })
+      return
+    }
+    setSaving(true)
+    try {
+      if (editingUser) {
+        await apiFetchJson(`/users/${editingUser.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: name.trim() || undefined,
+            role: assignRole,
+            faculty_id: facultyId ? Number(facultyId) : null,
+            clear_faculty_link: !facultyId,
+          }),
+        })
+        toast({ title: 'Login assignment updated' })
+      } else {
+        await apiFetchJson('/users/assign-login', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: email.trim().toLowerCase(),
+            name: name.trim() || undefined,
+            role: assignRole,
+            faculty_id: facultyId ? Number(facultyId) : null,
+          }),
+        })
+        toast({ title: 'Faculty login assigned' })
+      }
+      setModalOpen(false)
+      await loadData()
+    } catch (err) {
+      toast({
+        title: 'Save failed',
+        description: err instanceof Error ? err.message : 'Could not save login assignment.',
+        variant: 'destructive',
+      })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function removeUser(u: UserAccountRow) {
+    if (!confirm(`Remove login assignment for ${u.email || u.name}?`)) return
+    try {
+      const res = await apiFetch(`/users/${u.id}`, { method: 'DELETE' })
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, 'Delete failed'))
+      toast({ title: 'Login removed' })
+      await loadData()
+    } catch (err) {
+      toast({
+        title: 'Could not remove login',
+        description: err instanceof Error ? err.message : 'Delete failed',
+        variant: 'destructive',
+      })
+    }
+  }
+
+  const availableRoles = ROLE_OPTIONS.filter(
+    (r) => r !== 'SUPER_ADMIN' || currentRole === 'SUPER_ADMIN'
+  )
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3">
+          <div>
+            <CardTitle className="text-base font-semibold flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-primary" />
+              Faculty Login &amp; Role Assignments
+            </CardTitle>
+            <CardDescription className="text-xs mt-1">
+              Pre-assign email logins, roles, and faculty profiles. When the user signs in via Supabase, their role and faculty scope sync automatically.
+            </CardDescription>
+          </div>
+          {canManage && (
+            <Button size="sm" className="h-8 text-xs gap-1.5 shrink-0" onClick={() => openAssignModal()}>
+              <Plus className="h-3.5 w-3.5" /> Assign Faculty Login
+            </Button>
+          )}
+        </CardHeader>
+        <CardContent className="p-0 overflow-x-auto">
+          {loading ? (
+            <div className="p-8 text-center text-xs text-muted-foreground flex items-center justify-center gap-2">
+              <Loader2 className="h-4 w-4 animate-spin" /> Loading user access mappings...
+            </div>
+          ) : users.length === 0 ? (
+            <div className="p-8 text-center text-xs text-muted-foreground">
+              No login accounts registered yet.
+            </div>
+          ) : (
+            <table className="w-full text-xs">
+              <thead className="bg-muted/40 border-y text-muted-foreground">
+                <tr>
+                  <th className="py-2.5 px-4 text-left font-medium">Account</th>
+                  <th className="py-2.5 px-3 text-left font-medium">Role</th>
+                  <th className="py-2.5 px-3 text-left font-medium">Linked Faculty</th>
+                  <th className="py-2.5 px-3 text-left font-medium">Status</th>
+                  {canManage && <th className="py-2.5 px-4 text-right font-medium">Actions</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50">
+                {users.map((u) => (
+                  <tr key={u.id} className="hover:bg-muted/20">
+                    <td className="py-2.5 px-4">
+                      <div className="font-medium text-foreground">{u.name}</div>
+                      <div className="font-mono text-[11px] text-muted-foreground">{u.email || '—'}</div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        {u.role}
+                      </Badge>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {u.faculty_name ? (
+                        <span className="font-medium text-foreground">{u.faculty_name}</span>
+                      ) : (
+                        <span className="text-muted-foreground">Unlinked</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <Badge
+                        variant={u.linked_status === 'active' ? 'default' : 'secondary'}
+                        className="text-[10px]"
+                      >
+                        {u.linked_status === 'active' ? 'Signed in' : 'Pending first login'}
+                      </Badge>
+                    </td>
+                    {canManage && (
+                      <td className="py-2.5 px-4 text-right">
+                        <div className="flex items-center justify-end gap-1">
+                          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => openEditModal(u)}>
+                            <Pencil className="h-3 w-3 mr-1" /> Edit
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+                            onClick={() => removeUser(u)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Dialog open={modalOpen} onOpenChange={setModalOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              {editingUser ? `Edit Access — ${editingUser.email || editingUser.name}` : 'Assign Faculty Login'}
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Link an email address to a faculty profile and RBAC role.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2 text-xs">
+            <div className="space-y-1">
+              <label className="text-muted-foreground font-medium block">Login Email *</label>
+              <Input
+                type="email"
+                placeholder="faculty@acropolis.in"
+                value={email}
+                disabled={Boolean(editingUser)}
+                onChange={(e) => setEmail(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-muted-foreground font-medium block">Display Name</label>
+              <Input
+                placeholder="e.g. Prof. Manoj Gupta"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-muted-foreground font-medium block">Portal Role *</label>
+                <Select value={assignRole} onValueChange={(v) => v && setAssignRole(v)}>
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="Role">{assignRole}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {availableRoles.map((r) => (
+                      <SelectItem key={r} value={r} className="text-xs font-mono">
+                        {r}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-muted-foreground font-medium block">Faculty Profile</label>
+                <Select value={facultyId || '__none__'} onValueChange={(v) => {
+                  const next = v === '__none__' ? '' : (v ?? '')
+                  setFacultyId(next)
+                  if (!name.trim() && next) {
+                    const matched = faculty.find((f) => String(f.id) === next)
+                    if (matched) setName(matched.name)
+                  }
+                }}>
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="Unlinked">
+                      {facultyId
+                        ? (faculty.find((f) => String(f.id) === facultyId)?.name ?? 'Linked faculty')
+                        : 'Unlinked'}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__" className="text-xs">Unlinked</SelectItem>
+                    {faculty.map((f) => (
+                      <SelectItem key={f.id} value={String(f.id)} className="text-xs">
+                        {f.name}{f.abbreviation ? ` (${f.abbreviation})` : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setModalOpen(false)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button size="sm" onClick={saveLoginAssignment} disabled={saving}>
+              {saving ? 'Saving...' : 'Save Assignment'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
+
 export default function SettingsPage() {
   const { role, loading: authLoading } = useAuth()
   const canAccessSettings = canAny(role, ['faculty.manage', 'seating.manage', 'exam.create', 'system.manage'])
@@ -1486,6 +1817,11 @@ export default function SettingsPage() {
           <TabsTrigger value="exams" className="gap-2">
             <Calendar className="h-3.5 w-3.5" /> Exams
           </TabsTrigger>
+          {canManageFacultyAndClasses && (
+            <TabsTrigger value="logins" className="gap-2">
+              <KeyRound className="h-3.5 w-3.5" /> Faculty Logins
+            </TabsTrigger>
+          )}
           <TabsTrigger value="system" className="gap-2">
             <Server className="h-3.5 w-3.5" /> System
           </TabsTrigger>
@@ -1503,6 +1839,11 @@ export default function SettingsPage() {
         <TabsContent value="exams">
           <ExamsTab canManage={canManageExams} />
         </TabsContent>
+        {canManageFacultyAndClasses && (
+          <TabsContent value="logins">
+            <LoginsTab canManage={canManageFacultyAndClasses} currentRole={role} />
+          </TabsContent>
+        )}
         <TabsContent value="system">
           <SystemTab />
         </TabsContent>

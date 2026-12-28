@@ -284,3 +284,28 @@ class FacultyExamStatusOut(BaseModel):
     department: Optional[str] = None
     status: str  # 'Available' | 'Teaching' | 'On duty' | 'Exempt'
     reason: str
+
+
+class UserLoginAssignIn(BaseModel):
+    email: str
+    name: Optional[str] = None
+    role: str = "FACULTY"
+    faculty_id: Optional[int] = None
+
+
+class UserRoleUpdateIn(BaseModel):
+    name: Optional[str] = None
+    role: Optional[str] = None
+    faculty_id: Optional[int] = None
+    clear_faculty_link: bool = False
+
+
+class UserOut(BaseModel):
+    id: int
+    email: Optional[str] = None
+    name: str
+    role: str
+    faculty_id: Optional[int] = None
+    faculty_name: Optional[str] = None
+    supabase_uid: Optional[str] = None
+    linked_status: str = "pending"

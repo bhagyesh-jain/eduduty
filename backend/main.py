@@ -264,6 +264,191 @@ def auth_me(current_user: models.User = Depends(get_current_user)):
     }
 
 
+def _sync_supabase_app_metadata(supabase_uid: Optional[str], role: str, faculty_id: Optional[int]) -> None:
+    """Best-effort sync of role/faculty_id to Supabase Auth app_metadata when service role key is present."""
+    if not supabase_uid:
+        return
+    supa_url = (os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL") or "").strip().rstrip("/")
+    service_key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+    if not supa_url or not service_key:
+        return
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"{supa_url}/auth/v1/admin/users/{supabase_uid}",
+            data=json.dumps({"app_metadata": {"role": role, "faculty_id": faculty_id}}).encode("utf-8"),
+            headers={
+                "apikey": service_key,
+                "Authorization": f"Bearer {service_key}",
+                "Content-Type": "application/json",
+            },
+            method="PUT",
+        )
+        urllib.request.urlopen(req, timeout=5)
+    except Exception as exc:
+        print(f"warning: supabase app_metadata sync skipped: {exc}", flush=True)
+
+
+def _user_to_out(u: models.User, fac_map: dict[int, models.Faculty]) -> dict:
+    fac = fac_map.get(u.faculty_id) if u.faculty_id else None
+    return {
+        "id": u.id,
+        "email": u.email,
+        "name": u.name,
+        "role": u.role,
+        "faculty_id": u.faculty_id,
+        "faculty_name": fac.name if fac else None,
+        "supabase_uid": u.supabase_uid,
+        "linked_status": "active" if u.supabase_uid else "pending",
+    }
+
+
+@app.get("/users", response_model=list[schemas.UserOut])
+def list_users(
+    current_user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    users = db.query(models.User).order_by(models.User.id.asc()).all()
+    fac_map = {f.id: f for f in db.query(models.Faculty).all()}
+    return [_user_to_out(u, fac_map) for u in users]
+
+
+@app.post("/users/assign-login", response_model=schemas.UserOut)
+def assign_faculty_login(
+    req: schemas.UserLoginAssignIn,
+    current_user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    import core.security as sec
+
+    email = (req.email or "").strip().lower()
+    if not email or "@" not in email or "." not in email.split("@", 1)[-1]:
+        raise HTTPException(status_code=422, detail="A valid email address is required.")
+
+    role = (req.role or "FACULTY").strip().upper()
+    if role not in sec.ALL_ROLES:
+        raise HTTPException(status_code=422, detail=f"Unsupported role '{role}'.")
+    if role == sec.SUPER_ADMIN and current_user.role != sec.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Only SUPER_ADMIN may assign SUPER_ADMIN privileges.")
+
+    fac = None
+    if req.faculty_id is not None:
+        fac = db.query(models.Faculty).filter_by(id=req.faculty_id).first()
+        if not fac or not getattr(fac, "active", True):
+            raise HTTPException(status_code=404, detail="Selected faculty profile not found.")
+        # Unlink previous placeholder user bound to same faculty_id if moving login to a different email
+        existing_fac_holders = db.query(models.User).filter(
+            models.User.faculty_id == fac.id,
+            models.User.email != email,
+        ).all()
+        for holder in existing_fac_holders:
+            holder.faculty_id = None
+
+    user = db.query(models.User).filter(models.User.email == email).first()
+    resolved_name = (req.name or "").strip() or (fac.name if fac else email.split("@")[0])
+
+    if user:
+        if user.role == sec.SUPER_ADMIN and current_user.role != sec.SUPER_ADMIN and role != sec.SUPER_ADMIN:
+            raise HTTPException(status_code=403, detail="Only SUPER_ADMIN may modify a SUPER_ADMIN account.")
+        old_role = user.role
+        user.name = resolved_name
+        user.role = role
+        user.faculty_id = req.faculty_id
+        action_note = f"Updated login assignment ({old_role} -> {role})"
+    else:
+        user = models.User(
+            email=email,
+            name=resolved_name,
+            role=role,
+            faculty_id=req.faculty_id,
+        )
+        db.add(user)
+        db.flush()
+        action_note = f"Created faculty login assignment ({role})"
+
+    db.add(
+        models.AuditLog(
+            table_name="users",
+            record_id=user.id,
+            field_changed="role_faculty_id",
+            old_value=None,
+            new_value=f"{role}:faculty={req.faculty_id}",
+            changed_by=current_user.id,
+            reason=action_note,
+        )
+    )
+    db.commit()
+    db.refresh(user)
+    _sync_supabase_app_metadata(user.supabase_uid, user.role, user.faculty_id)
+    fac_map = {fac.id: fac} if fac else {}
+    return _user_to_out(user, fac_map)
+
+
+@app.patch("/users/{user_id}", response_model=schemas.UserOut)
+def update_user_assignment(
+    user_id: int,
+    req: schemas.UserRoleUpdateIn,
+    current_user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    import core.security as sec
+
+    user = db.query(models.User).filter_by(id=user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    if req.role is not None:
+        next_role = req.role.strip().upper()
+        if next_role not in sec.ALL_ROLES:
+            raise HTTPException(status_code=422, detail=f"Unsupported role '{next_role}'.")
+        if (next_role == sec.SUPER_ADMIN or user.role == sec.SUPER_ADMIN) and current_user.role != sec.SUPER_ADMIN:
+            raise HTTPException(status_code=403, detail="Only SUPER_ADMIN may assign or alter SUPER_ADMIN roles.")
+        if user.id == current_user.id and next_role != user.role:
+            raise HTTPException(status_code=400, detail="You cannot change your own active administrative role.")
+        user.role = next_role
+
+    if req.name is not None and req.name.strip():
+        user.name = req.name.strip()
+
+    if req.clear_faculty_link:
+        user.faculty_id = None
+    elif req.faculty_id is not None:
+        fac = db.query(models.Faculty).filter_by(id=req.faculty_id).first()
+        if not fac or not getattr(fac, "active", True):
+            raise HTTPException(status_code=404, detail="Selected faculty profile not found.")
+        other = db.query(models.User).filter(models.User.faculty_id == fac.id, models.User.id != user.id).all()
+        for o in other:
+            o.faculty_id = None
+        user.faculty_id = fac.id
+
+    db.commit()
+    db.refresh(user)
+    _sync_supabase_app_metadata(user.supabase_uid, user.role, user.faculty_id)
+    fac_map = {f.id: f for f in db.query(models.Faculty).all()}
+    return _user_to_out(user, fac_map)
+
+
+@app.delete("/users/{user_id}")
+def remove_user_assignment(
+    user_id: int,
+    current_user: models.User = Depends(require_permission("faculty.manage")),
+    db: Session = Depends(get_db),
+):
+    import core.security as sec
+
+    user = db.query(models.User).filter_by(id=user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if user.id == current_user.id:
+        raise HTTPException(status_code=400, detail="You cannot delete your own user account.")
+    if user.role == sec.SUPER_ADMIN and current_user.role != sec.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Only SUPER_ADMIN may remove a SUPER_ADMIN account.")
+
+    db.delete(user)
+    db.commit()
+    return {"ok": True}
+
+
 # ── Attendance upload ──────────────────────────────────────────────────────────
 
 def _to_int(v) -> int:
