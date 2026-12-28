@@ -75,40 +75,60 @@ def update_eligibility_override(db: Session, eligibility_id: int, override: bool
         db.refresh(db_record)
     return db_record
 
-def compute_eligibility_for_student(db: Session, student_id: int, mst_exam_id: int):
-    # Dummy logic to calculate eligibility from attendance_records
+def get_eligibility_threshold(db: Session) -> int:
+    """Return configured MST eligibility attendance threshold (50 or 75, default 50)."""
+    rule = db.query(models.SystemRule).filter(models.SystemRule.key == "eligibility_threshold_pct").first()
+    if rule and rule.value is not None:
+        try:
+            val = int(round(float(rule.value)))
+            if val in (50, 75):
+                return val
+        except (TypeError, ValueError):
+            pass
+    return 50
+
+
+def compute_eligibility_for_student(
+    db: Session,
+    student_id: int,
+    mst_exam_id: int,
+    threshold_pct: float | None = None,
+):
     records = db.query(models.AttendanceRecord).filter(models.AttendanceRecord.student_id == student_id).all()
     if not records:
-        return
-        
+        return None
+
+    threshold = float(threshold_pct) if threshold_pct is not None else float(get_eligibility_threshold(db))
+    borderline_low = max(0.0, threshold - 5.0)
+
     total_conducted = sum(r.classes_conducted for r in records)
     total_attended = sum(r.classes_attended for r in records)
-    
+
     overall_pct = (Decimal(total_attended) / Decimal(total_conducted) * 100) if total_conducted > 0 else 0
     overall_pct = round(overall_pct, 2)
-    
+
     lowest_pct = min([(Decimal(r.classes_attended) / Decimal(r.classes_conducted) * 100) if r.classes_conducted > 0 else 0 for r in records]) if records else 0
     lowest_pct = round(lowest_pct, 2)
-    
+
     status = "Missing"
     if total_conducted > 0:
-        if overall_pct >= 50:
+        if overall_pct >= threshold:
             status = "Eligible"
-        elif 45 <= overall_pct < 50:
+        elif borderline_low <= overall_pct < threshold:
             status = "Borderline"
         else:
             status = "Not eligible"
-            
+
     el_record = db.query(models.MstEligibility).filter(
         models.MstEligibility.student_id == student_id,
         models.MstEligibility.mst_exam_id == mst_exam_id
     ).first()
-    
+
     if el_record:
         el_record.overall_pct = overall_pct
         el_record.lowest_subject_pct = lowest_pct
-        # Status won't change if it was already manually overridden (unless we want to recalculate base status)
-        el_record.status = status
+        if not el_record.override:
+            el_record.status = status
     else:
         el_record = models.MstEligibility(
             student_id=student_id,
@@ -118,10 +138,45 @@ def compute_eligibility_for_student(db: Session, student_id: int, mst_exam_id: i
             status=status
         )
         db.add(el_record)
-        
+
     db.commit()
     db.refresh(el_record)
     return el_record
+
+
+def recalculate_eligibility_threshold(db: Session, threshold_pct: float) -> int:
+    """Recompute all student eligibility records for active exams using the updated threshold."""
+    borderline_low = max(0.0, float(threshold_pct) - 5.0)
+    records = db.query(models.MstEligibility).all()
+    if records:
+        updated = 0
+        for rec in records:
+            overall = float(rec.overall_pct or 0.0)
+            if overall <= 0:
+                continue
+            if overall >= float(threshold_pct):
+                new_status = "Eligible"
+            elif borderline_low <= overall < float(threshold_pct):
+                new_status = "Borderline"
+            else:
+                new_status = "Not eligible"
+            if not rec.override:
+                rec.status = new_status
+                updated += 1
+        db.commit()
+        return updated
+
+    # Fallback: compute from attendance records for all active exams
+    count = 0
+    students = db.query(models.Student).filter(models.Student.active.is_(True)).all()
+    exams = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).all()
+    for ex in exams:
+        for s in students:
+            if ex.class_id and s.class_id != ex.class_id:
+                continue
+            if compute_eligibility_for_student(db, s.id, ex.id, threshold_pct=float(threshold_pct)):
+                count += 1
+    return count
 
 
 # ── Timetable ──────────────────────────────────────────────────────────────────

@@ -1,15 +1,17 @@
 'use client'
 
 import { useState, useCallback, useEffect } from 'react'
+import * as XLSX from 'xlsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { UploadCloud, CheckCircle, AlertTriangle, Trash2, Database, RefreshCw, Tag } from "lucide-react"
+import { UploadCloud, CheckCircle, AlertTriangle, Trash2, Database, RefreshCw, Tag, Download, FileSpreadsheet, Info, Eye } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
 import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
+import { can } from "@/lib/permissions"
 
 interface ClassItem {
   id: number
@@ -56,7 +58,53 @@ export default function AttendanceUpload() {
   const [deletingBatch, setDeletingBatch] = useState<string | null>(null)
 
   const { toast } = useToast()
-  const { session, loading: authLoading } = useAuth()
+  const { session, loading: authLoading, role } = useAuth()
+  const canImport = can(role, 'attendance.import')
+
+  const downloadFlatTemplate = () => {
+    const rows = [
+      {
+        "Enrollment No.": "0827CI241001",
+        "Student Name": "Aarav Sharma",
+        "Total Class": 40,
+        "Attended": 34,
+        "Batch": 1,
+      },
+      {
+        "Enrollment No.": "0827CI241002",
+        "Student Name": "Diya Verma",
+        "Total Class": 40,
+        "Attended": 18,
+        "Batch": 2,
+      },
+    ]
+    const ws = XLSX.utils.json_to_sheet(rows)
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, "Attendance")
+    XLSX.writeFile(wb, "EduDuty_Flat_Attendance_Template.xlsx")
+  }
+
+  const downloadMultiSubjectTemplate = () => {
+    const wb = XLSX.utils.book_new()
+    const subjects = [
+      { sheet: "PPL", code: "CSIT-501", name: "Principles of Programming Languages", fac: "Prof. Faculty One" },
+      { sheet: "CN", code: "CSIT-502", name: "Computer Networks", fac: "Prof. Faculty Two" },
+    ]
+    for (const s of subjects) {
+      const aoa = [
+        ["Department of Computer Science & Information Technology", "", "", "", ""],
+        ["Subject Code", ":", s.code, "", ""],
+        ["Subject Name", ":", s.name, "", ""],
+        ["Faculty Name", ":", s.fac, "", ""],
+        ["S.No.", "Enrollment NO.", "Student Name", "Total Class", 30],
+        [1, "0827CI241001", "Aarav Sharma", 26, ""],
+        [2, "0827CI241002", "Diya Verma", 14, ""],
+      ]
+      const ws = XLSX.utils.aoa_to_sheet(aoa)
+      XLSX.utils.book_append_sheet(wb, ws, s.sheet)
+    }
+    XLSX.writeFile(wb, "EduDuty_MultiSubject_Workbook_Template.xlsx")
+  }
 
   const loadBatches = useCallback(async (forceRefresh = false) => {
     const cached = !forceRefresh ? getCachedJson<BatchItem[]>('/import-batches') : null
@@ -201,12 +249,67 @@ export default function AttendanceUpload() {
 
   return (
     <div className="space-y-6 animate-in pb-8">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight">Upload Attendance</h1>
-        <p className="text-muted-foreground mt-2">
-          Import Excel sheets to compute student eligibility. Tag each import with a <strong>Batch Label</strong> so datasets stay separate and can be cleared individually.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Upload Attendance</h1>
+          <p className="text-muted-foreground mt-2">
+            Import Excel sheets to compute student eligibility. Tag each import with a <strong>Batch Label</strong> so datasets stay separate and can be cleared individually.
+          </p>
+        </div>
+        {!canImport && (
+          <Badge variant="outline" className="w-fit gap-1.5 text-xs">
+            <Eye className="h-3.5 w-3.5" />
+            Read-only view
+          </Badge>
+        )}
       </div>
+
+      {/* Format Documentation & Sample Templates */}
+      <Card className="border-primary/20 bg-primary/[0.02]">
+        <CardHeader className="pb-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                <FileSpreadsheet className="h-4 w-4 text-primary" />
+                Excel Import Templates &amp; Format Guide
+              </CardTitle>
+              <CardDescription className="text-xs mt-0.5">
+                Download a ready-to-fill `.xlsx` template matching our parser before uploading (max 10 MiB, up to 20 sheets).
+              </CardDescription>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" size="sm" className="h-8 text-xs gap-1.5" onClick={downloadMultiSubjectTemplate}>
+                <Download className="h-3.5 w-3.5" />
+                Multi-Subject Template (.xlsx)
+              </Button>
+              <Button type="button" variant="outline" size="sm" className="h-8 text-xs gap-1.5" onClick={downloadFlatTemplate}>
+                <Download className="h-3.5 w-3.5" />
+                Flat Sheet Template (.xlsx)
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-3 md:grid-cols-2 text-xs pt-0">
+          <div className="rounded-lg border border-border/70 bg-card p-3 space-y-1">
+            <p className="font-semibold text-foreground flex items-center gap-1.5">
+              <Info className="h-3.5 w-3.5 text-primary" />
+              Option A: Multi-Subject Workbook (Acropolis Register)
+            </p>
+            <p className="text-muted-foreground leading-relaxed">
+              One sheet per subject containing header rows <code>Subject Code</code>, <code>Subject Name</code>, <code>Faculty Name</code>, a column row with <code>Enrollment NO.</code>, <code>Student Name</code>, and totals under <code>Total Class</code>.
+            </p>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-card p-3 space-y-1">
+            <p className="font-semibold text-foreground flex items-center gap-1.5">
+              <Info className="h-3.5 w-3.5 text-primary" />
+              Option B: Single Flat Sheet (Target Class Required)
+            </p>
+            <p className="text-muted-foreground leading-relaxed">
+              Columns: <code>Enrollment No.</code> / <code>Roll Number</code>, <code>Student Name</code>, <code>Total Class</code> / <code>Classes Conducted</code>, <code>Attended</code>, and optional <code>Batch</code> (<code>1</code> or <code>2</code>).
+            </p>
+          </div>
+        </CardContent>
+      </Card>
 
       <div className="grid gap-6 lg:grid-cols-5">
         {/* Upload Card */}
@@ -214,10 +317,22 @@ export default function AttendanceUpload() {
           <Card>
             <CardHeader>
               <CardTitle>Attendance Importer</CardTitle>
-              <CardDescription>Tag this import with a batch label, then drag &amp; drop your Excel file.</CardDescription>
+              <CardDescription>
+                {canImport
+                  ? 'Tag this import with a batch label, then drag & drop your Excel file.'
+                  : 'Attendance uploads and batch deletions require Admin or Coordinator permissions.'}
+              </CardDescription>
             </CardHeader>
             <CardContent>
-              {!uploadResult ? (
+              {!canImport ? (
+                <div className="border rounded-xl p-8 text-center space-y-2 bg-muted/30">
+                  <Eye className="h-8 w-8 text-muted-foreground mx-auto" />
+                  <p className="text-sm font-medium text-foreground">View-only access</p>
+                  <p className="text-xs text-muted-foreground">
+                    You can inspect imported dataset batches on the right, but cannot upload or remove attendance sheets.
+                  </p>
+                </div>
+              ) : !uploadResult ? (
                 <div className="space-y-5">
                   {/* Batch Label */}
                   <div className="space-y-2">
@@ -261,7 +376,14 @@ export default function AttendanceUpload() {
                     <div className="flex items-center gap-3">
                       <Select value={selectedClassId} onValueChange={(val) => setSelectedClassId(val || "")}>
                         <SelectTrigger id="class-select" className="w-full sm:w-80">
-                          <SelectValue placeholder="Select class…" />
+                          <SelectValue placeholder="Select class…">
+                            {selectedClassId
+                              ? (() => {
+                                  const cls = classes.find((c) => String(c.id) === selectedClassId)
+                                  return cls ? `${cls.name} · Year ${cls.year} (${cls.branch})` : "Select class…"
+                                })()
+                              : "Select class…"}
+                          </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           {classes.map((c) => (
@@ -408,7 +530,7 @@ export default function AttendanceUpload() {
                           {b.last_upload ? ` · ${new Date(b.last_upload).toLocaleDateString('en-IN')}` : ''}
                         </p>
                       </div>
-                      {b.is_named && (
+                      {canImport && b.is_named && (
                         <Button
                           variant="ghost"
                           size="sm"

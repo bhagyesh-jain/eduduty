@@ -62,6 +62,10 @@ class MstEligibilityBase(BaseModel):
     override_reason: Optional[str] = None
     override_by: Optional[int] = None
 
+class EligibilitySettingsUpdate(BaseModel):
+    threshold_pct: int  # 50 or 75
+
+
 class MstEligibilityOut(MstEligibilityBase):
     id: int
     

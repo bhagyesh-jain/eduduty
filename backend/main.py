@@ -1144,6 +1144,77 @@ def dashboard_stats(
 
 # ── Eligibility ────────────────────────────────────────────────────────────────
 
+@app.get("/eligibility/settings")
+def get_eligibility_settings(
+    user: models.User = Depends(require_permission("eligibility.read")),
+    db: Session = Depends(get_db),
+):
+    threshold = crud.get_eligibility_threshold(db)
+    return {
+        "threshold_pct": threshold,
+        "borderline_min_pct": max(0, threshold - 5),
+    }
+
+
+@app.put("/eligibility/settings")
+def update_eligibility_settings(
+    req: schemas.EligibilitySettingsUpdate,
+    user: models.User = Depends(require_permission("eligibility.override")),
+    db: Session = Depends(get_db),
+):
+    if req.threshold_pct not in (50, 75):
+        raise HTTPException(
+            status_code=422,
+            detail="Eligibility threshold must be 50 or 75.",
+        )
+
+    old_val = str(crud.get_eligibility_threshold(db))
+    borderline_low = max(0, req.threshold_pct - 5)
+
+    def _upsert_rule(key: str, val: str, desc: str):
+        r = db.query(models.SystemRule).filter_by(key=key).first()
+        if r:
+            r.value = val
+            r.updated_at = _dt.datetime.utcnow()
+        else:
+            db.add(models.SystemRule(key=key, value=val, description=desc))
+
+    _upsert_rule(
+        "eligibility_threshold_pct",
+        str(req.threshold_pct),
+        "Minimum overall attendance % to be MST-eligible",
+    )
+    _upsert_rule(
+        "borderline_band_pct",
+        f"{borderline_low}-{req.threshold_pct - 0.01:.2f}",
+        "Attendance % range flagged as borderline",
+    )
+    _upsert_rule(
+        "seat_min_pct",
+        str(borderline_low),
+        "Minimum attendance % required to generate seats or mark exam roll call",
+    )
+
+    recalculated = crud.recalculate_eligibility_threshold(db, float(req.threshold_pct))
+    db.add(
+        models.AuditLog(
+            table_name="system_rules",
+            record_id=0,
+            field_changed="eligibility_threshold_pct",
+            old_value=old_val,
+            new_value=str(req.threshold_pct),
+            changed_by=user.id,
+            reason=f"Eligibility threshold updated from {old_val}% to {req.threshold_pct}%",
+        )
+    )
+    db.commit()
+    return {
+        "threshold_pct": req.threshold_pct,
+        "borderline_min_pct": borderline_low,
+        "recalculated": recalculated,
+    }
+
+
 @app.get("/eligibility/{mst_exam_id}", response_model=list[schemas.MstEligibilityDisplay])
 def get_eligibility(
     mst_exam_id: int,
