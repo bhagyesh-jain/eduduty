@@ -285,6 +285,108 @@ def build_student_pdf(roll_number: str, db: Session) -> bytes:
     return bytes(pdf.output())
 
 
+# ── Direct fpdf2 Eligibility List PDF ──────────────────────────────────────────
+def build_eligibility_pdf(
+    mst_exam_id: int,
+    db: Session,
+    status_filter: str = "all",
+    class_id: int | None = None,
+) -> bytes:
+    exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
+    if not exam:
+        raise ValueError(f"Exam {mst_exam_id} not found.")
+
+    norm_filter = (status_filter or "all").strip().lower()
+    if norm_filter not in ("all", "eligible", "not_eligible", "borderline"):
+        norm_filter = "all"
+
+    query = (
+        db.query(models.MstEligibility, models.Student, models.Class.name)
+        .join(models.Student, models.Student.id == models.MstEligibility.student_id)
+        .join(models.Class, models.Class.id == models.Student.class_id)
+        .filter(
+            models.MstEligibility.mst_exam_id == mst_exam_id,
+            models.Student.active.is_(True),
+        )
+    )
+    if class_id is not None:
+        query = query.filter(models.Student.class_id == class_id)
+
+    all_rows = query.order_by(models.Class.name, models.Student.roll_number).all()
+
+    def _matches(el: models.MstEligibility) -> bool:
+        st = (el.status or "").strip().lower()
+        if norm_filter == "eligible":
+            return st == "eligible"
+        if norm_filter == "not_eligible":
+            return st in ("not eligible", "ineligible")
+        if norm_filter == "borderline":
+            return st in ("borderline", "conditionally_eligible")
+        return True
+
+    filtered_rows = [row for row in all_rows if _matches(row[0])]
+
+    filter_titles = {
+        "all": "Complete Eligibility List",
+        "eligible": "Eligible Students List",
+        "not_eligible": "Not Eligible Students List",
+        "borderline": "Borderline Students List",
+    }
+    subtitle = (
+        f"Department of Computer Science & Information Technology | "
+        f"{_safe_str(exam.label)} - {filter_titles[norm_filter]}"
+    )
+
+    pdf = _get_academic_pdf_class()(
+        title_text="ACROPOLIS INSTITUTE OF TECHNOLOGY & RESEARCH, INDORE",
+        subtitle_text=subtitle,
+        orientation='L',
+    )
+    pdf.add_page()
+
+    pdf.set_font('Helvetica', '', 9)
+    pdf.set_text_color(71, 85, 105)
+    exam_date_str = exam.exam_date.strftime("%d %b %Y") if exam.exam_date else "Scheduled"
+    pdf.cell(
+        0,
+        6,
+        f"Exam: {_safe_str(exam.label)} | Date: {exam_date_str} | Total Listed: {len(filtered_rows)}",
+        new_x='LMARGIN',
+        new_y='NEXT',
+    )
+    pdf.ln(2)
+
+    if not filtered_rows:
+        pdf.set_font('Helvetica', 'I', 10)
+        pdf.cell(0, 10, "No student records match this eligibility filter.", align='C')
+        return bytes(pdf.output())
+
+    pdf.set_font('Helvetica', 'B', 8)
+    pdf.set_text_color(30, 41, 59)
+    col_widths = (12, 38, 62, 32, 26, 30, 32, 42)
+    with pdf.table(col_widths=col_widths, text_align="CENTER", line_height=6) as table:
+        hdr = table.row()
+        for col in ["#", "Roll Number", "Student Name", "Class", "Overall %", "Lowest Subj %", "Status", "Override / Remarks"]:
+            hdr.cell(col)
+
+        pdf.set_font('Helvetica', '', 8)
+        for idx, (el, student, cname) in enumerate(filtered_rows, start=1):
+            r = table.row()
+            r.cell(str(idx))
+            r.cell(_safe_str(student.roll_number))
+            r.cell(_safe_str(student.name))
+            r.cell(_safe_str(cname))
+            r.cell(f"{(el.overall_pct or 0):.1f}%")
+            r.cell(f"{(el.lowest_subject_pct or 0):.1f}%")
+            status_txt = _safe_str(el.status)
+            if el.override:
+                status_txt += " (Override)"
+            r.cell(status_txt)
+            r.cell(_safe_str(el.override_reason or "-"))
+
+    return bytes(pdf.output())
+
+
 # ── Direct fpdf2 VT Compulsory List PDF ────────────────────────────────────────
 def build_follow_up_pdf(rows) -> bytes:
     pdf = _get_academic_pdf_class()(

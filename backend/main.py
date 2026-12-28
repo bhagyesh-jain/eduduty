@@ -65,9 +65,10 @@ _AI_VIEW_DEFS = {
     "v_vt_follow_up_status": _FOLLOW_UP_VIEW_BODY,
     "ai_eligibility_summary": """
         SELECT c.name AS class_name, c.year AS class_year, e.label AS mst_label, e.id AS mst_exam_id,
-        SUM(CASE WHEN me.status = 'Eligible' THEN 1 ELSE 0 END) AS eligible_count,
-        SUM(CASE WHEN me.status = 'Not eligible' THEN 1 ELSE 0 END) AS ineligible_count,
-        SUM(CASE WHEN me.status = 'Missing' THEN 1 ELSE 0 END) AS missing_count
+        SUM(CASE WHEN LOWER(me.status) = 'eligible' THEN 1 ELSE 0 END) AS eligible_count,
+        SUM(CASE WHEN LOWER(me.status) IN ('borderline', 'conditionally_eligible') THEN 1 ELSE 0 END) AS borderline_count,
+        SUM(CASE WHEN LOWER(me.status) IN ('not eligible', 'ineligible') THEN 1 ELSE 0 END) AS ineligible_count,
+        SUM(CASE WHEN LOWER(me.status) = 'missing' THEN 1 ELSE 0 END) AS missing_count
         FROM mst_eligibility me
         JOIN students s ON s.id = me.student_id
         JOIN classes c ON c.id = s.class_id
@@ -92,7 +93,7 @@ _AI_VIEW_DEFS = {
         JOIN classes c ON c.id = s.class_id
     """,
     "ai_duty_roster": """
-        SELECT e.label AS mst_label, e.exam_date, r.room_number, f.name AS faculty_name, d.status AS duty_status
+        SELECT e.label AS mst_label, e.exam_date, r.room_number, f.name AS faculty_name, f.id AS faculty_id, d.status AS duty_status
         FROM invigilation_duties d
         JOIN mst_exams e ON e.id = d.mst_exam_id
         JOIN rooms r ON r.id = d.room_id
@@ -170,6 +171,12 @@ def _run_dev_startup_db_init():
                         _mc.execute(models.text("ALTER TABLE attendance_records ADD COLUMN batch_label VARCHAR(100)"))
                         _mc.commit()
                         print("Migration: added batch_label to attendance_records", flush=True)
+                    for _tbl in ("classes", "faculty", "rooms", "mst_exams"):
+                        if _tbl in existing_tables:
+                            _tcols = [row[1] for row in _mc.execute(models.text(f"PRAGMA table_info({_tbl})")).fetchall()]
+                            if "active" not in _tcols:
+                                _mc.execute(models.text(f"ALTER TABLE {_tbl} ADD COLUMN active BOOLEAN NOT NULL DEFAULT 1"))
+                                _mc.commit()
             except Exception as _me:
                 print(f"warning: column migration: {_me}", flush=True)
     else:
@@ -1181,10 +1188,19 @@ async def ai_query(
     """
     import ai_service
     try:
-        result = await ai_service.handle_ai_message(req.message, db, read_db=read_db)
+        result = await ai_service.handle_ai_message(
+            req.message,
+            db,
+            read_db=read_db,
+            current_user=user,
+        )
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        print(f"ai_query error: {exc}", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail="AI assistant encountered an internal error while processing your request.",
+        )
 
 @app.post("/ai/confirm-write")
 def ai_confirm_write(
@@ -1201,8 +1217,12 @@ def ai_confirm_write(
         return {"success": True, "changed": result}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        print(f"ai_confirm_write error: {exc}", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not apply the requested AI action.",
+        )
 
 
 # ── PDF generation ─────────────────────────────────────────────────────────────
@@ -1284,6 +1304,37 @@ def get_duties_pdf(
         pdf_bytes = pdf_service.build_duties_pdf(mst_exam_id, db)
         exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
         fname = f"duties_{exam.label if exam else mst_exam_id}.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"inline; filename={fname}"},
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/pdf/eligibility/{mst_exam_id}")
+def get_eligibility_pdf(
+    mst_exam_id: int,
+    filter: str = "all",
+    class_id: Optional[int] = None,
+    user: models.User = Depends(require_permission("reports.read")),
+    db: Session = Depends(get_db),
+):
+    """Generate and stream an Acropolis eligibility PDF (all / eligible / not_eligible / borderline)."""
+    import pdf_service
+    try:
+        pdf_bytes = pdf_service.build_eligibility_pdf(
+            mst_exam_id,
+            db,
+            status_filter=filter,
+            class_id=class_id,
+        )
+        exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
+        slug = re.sub(r"[^a-zA-Z0-9_-]", "_", (filter or "all").lower())
+        fname = f"eligibility_{exam.label if exam else mst_exam_id}_{slug}.pdf"
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",

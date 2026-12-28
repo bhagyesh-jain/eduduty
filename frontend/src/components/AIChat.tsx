@@ -308,6 +308,33 @@ export function AIChat({ selectedPrompt, onPromptConsumed }: {
                               {children}
                             </tr>
                           ),
+                          a: ({ href, children }) => {
+                            if (href && href.startsWith('/pdf/')) {
+                              return (
+                                <button
+                                  type="button"
+                                  className="inline-flex items-center gap-1 text-primary underline underline-offset-4 hover:text-primary/80 font-medium cursor-pointer"
+                                  onClick={() => {
+                                    void openAuthenticatedFile(href).catch(err => {
+                                      toast({
+                                        title: 'Could not open PDF',
+                                        description: err instanceof Error ? err.message : 'Download failed',
+                                        variant: 'destructive',
+                                      })
+                                    })
+                                  }}
+                                >
+                                  <FileText className="h-3 w-3 inline" />
+                                  {children}
+                                </button>
+                              )
+                            }
+                            return (
+                              <a href={href} className="text-primary underline underline-offset-4 hover:text-primary/80">
+                                {children}
+                              </a>
+                            )
+                          },
                         }}
                       >
                         {msg.content}
