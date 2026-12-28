@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState, useMemo, useCallback } from "react"
+import { useEffect, useState, useMemo, useCallback, useRef } from "react"
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select"
@@ -10,10 +10,11 @@ import { Badge } from "@/components/ui/badge"
 import { useToast } from "@/components/ui/use-toast"
 import {
   CheckCircle2, XCircle, MinusCircle, Search, RefreshCw,
-  Users, UserCheck, UserX, AlertCircle,
+  Users, UserCheck, UserX, AlertCircle, Eye,
 } from "lucide-react"
 import { apiFetchJson as apiFetch, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
+import { can } from "@/lib/permissions"
 
 type Exam = {
   id: number
@@ -44,10 +45,6 @@ function StatusIcon({ mark }: { mark: Mark }) {
   return <MinusCircle className="h-4 w-4 text-muted-foreground/40 shrink-0" />
 }
 
-function nextMark(m: Mark): Mark {
-  return m === "Present" ? "Absent" : "Present"
-}
-
 export default function RollCallPage() {
   const initialExams = getCachedJson<Exam[]>("/mst/exams") ?? []
   const initialExamId = initialExams.length > 0 ? initialExams[0].id : null
@@ -69,8 +66,17 @@ export default function RollCallPage() {
   const [submitting, setSubmitting] = useState(false)
   const [saving,   setSaving]   = useState<Record<number, boolean>>({})
   const [error, setError] = useState<string | null>(null)
+  const clickTimersRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({})
   const { toast } = useToast()
-  const { session, loading: authLoading } = useAuth()
+  const { session, loading: authLoading, role } = useAuth()
+  const canMarkAttendance = can(role, "attendance.mark")
+
+  useEffect(() => {
+    const timers = clickTimersRef.current
+    return () => {
+      Object.values(timers).forEach(clearTimeout)
+    }
+  }, [])
 
   // Load exams on mount
   useEffect(() => {
@@ -124,24 +130,49 @@ export default function RollCallPage() {
     if (examId) loadRollcall(examId)
   }, [examId, loadRollcall])
 
-  // Mark a student
-  async function toggle(studentId: number) {
-    if (!examId) return
-    const next = nextMark(marks[studentId] ?? null)
-    setMarks(prev => ({ ...prev, [studentId]: next }))  // optimistic
+  // Mark a student explicitly as Present (click) or Absent (double-click) and persist
+  async function markStudentStatus(studentId: number, status: "Present" | "Absent") {
+    if (!examId || !canMarkAttendance) return
+    const previous = marks[studentId] ?? null
+    setMarks(prev => ({ ...prev, [studentId]: status }))  // optimistic
     setSaving(prev => ({ ...prev, [studentId]: true }))
     try {
       await apiFetch("/mst/attendance/mark", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mst_exam_id: examId, student_id: studentId, status: next }),
+        body: JSON.stringify({ mst_exam_id: examId, student_id: studentId, status }),
       })
     } catch (e) {
       toast({ title: "Save failed", description: (e as Error).message, variant: "destructive" })
-      setMarks(prev => ({ ...prev, [studentId]: marks[studentId] ?? null })) // revert
+      setMarks(prev => ({ ...prev, [studentId]: previous })) // revert
     } finally {
       setSaving(prev => ({ ...prev, [studentId]: false }))
     }
+  }
+
+  function handleRowClick(studentId: number, clickCount: number) {
+    if (!canMarkAttendance || !examId) return
+    if (clickTimersRef.current[studentId]) {
+      clearTimeout(clickTimersRef.current[studentId])
+      delete clickTimersRef.current[studentId]
+    }
+    if (clickCount >= 2) {
+      void markStudentStatus(studentId, "Absent")
+      return
+    }
+    clickTimersRef.current[studentId] = setTimeout(() => {
+      delete clickTimersRef.current[studentId]
+      void markStudentStatus(studentId, "Present")
+    }, 200)
+  }
+
+  function handleRowDoubleClick(studentId: number) {
+    if (!canMarkAttendance || !examId) return
+    if (clickTimersRef.current[studentId]) {
+      clearTimeout(clickTimersRef.current[studentId])
+      delete clickTimersRef.current[studentId]
+    }
+    void markStudentStatus(studentId, "Absent")
   }
 
   // Mark ALL visible students as present in one atomic bulk request
@@ -232,24 +263,40 @@ export default function RollCallPage() {
     })
   }, [students, marks, search, filter])
 
+  const selectedExam = useMemo(() => exams.find(e => e.id === examId) ?? null, [exams, examId])
+
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col gap-1">
-        <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-          <Users className="h-6 w-6" />
-          MST Roll Call
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          Click any student to toggle Present / Absent. Saves instantly.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
+            <Users className="h-6 w-6" />
+            MST Roll Call
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            {canMarkAttendance
+              ? "Click a student to mark Present, or double-click to mark Absent. Persists automatically."
+              : "Read-only attendance roll call view."}
+          </p>
+        </div>
+        {!canMarkAttendance && (
+          <Badge variant="outline" className="w-fit gap-1.5 text-xs">
+            <Eye className="h-3.5 w-3.5" />
+            Read-only
+          </Badge>
+        )}
       </div>
 
       {/* Exam selector */}
       <div className="flex flex-wrap items-center gap-3">
         <Select value={examId ? String(examId) : ""} onValueChange={v => setExamId(Number(v))}>
           <SelectTrigger id="rollcall-exam-select" className="min-w-[320px] max-w-md">
-            <SelectValue placeholder="Pick an exam…" />
+            <SelectValue placeholder="Pick an exam…">
+              {selectedExam
+                ? `${selectedExam.display_name || `${selectedExam.label}${selectedExam.class_name ? ` · ${selectedExam.class_name}` : ""}`}`
+                : "Pick an exam…"}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             {exams.map(e => (
@@ -321,22 +368,26 @@ export default function RollCallPage() {
               />
             </div>
 
-            <Button variant="outline" size="sm" className="h-8" onClick={markAllPresent}>
-              <CheckCircle2 className="h-3.5 w-3.5 mr-1.5 text-emerald-500" />
-              All Present
-            </Button>
+            {canMarkAttendance && (
+              <>
+                <Button variant="outline" size="sm" className="h-8" onClick={markAllPresent}>
+                  <CheckCircle2 className="h-3.5 w-3.5 mr-1.5 text-emerald-500" />
+                  All Present
+                </Button>
 
-            {/* Main Submit Attendance Button */}
-            <Button
-              id="submit-attendance-btn"
-              size="sm"
-              className="h-8 ml-auto bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm px-4"
-              onClick={submitAttendance}
-              disabled={submitting || students.length === 0}
-            >
-              {submitting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-              {submitting ? "Submitting..." : `Submit Attendance (${counts.present + counts.absent}/${counts.total})`}
-            </Button>
+                {/* Main Submit Attendance Button */}
+                <Button
+                  id="submit-attendance-btn"
+                  size="sm"
+                  className="h-8 ml-auto bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm px-4"
+                  onClick={submitAttendance}
+                  disabled={submitting || students.length === 0}
+                >
+                  {submitting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                  {submitting ? "Submitting..." : `Submit Attendance (${counts.present + counts.absent}/${counts.total})`}
+                </Button>
+              </>
+            )}
           </div>
 
           {/* Error, Loading, Empty, or List */}
@@ -405,9 +456,12 @@ export default function RollCallPage() {
                     <button
                       key={s.student_id}
                       id={`rollcall-row-${s.roll_number}`}
-                      onClick={() => toggle(s.student_id)}
-                      disabled={isSaving}
-                      className={`w-full grid grid-cols-[auto_1fr_auto_auto] items-center gap-4 px-4 py-3 text-left transition-colors ${markStyle(mark)} ${isSaving ? "opacity-60" : ""}`}
+                      type="button"
+                      onClick={(e) => handleRowClick(s.student_id, e.detail)}
+                      onDoubleClick={() => handleRowDoubleClick(s.student_id)}
+                      disabled={isSaving || !canMarkAttendance}
+                      title={canMarkAttendance ? "Single-click = Present · Double-click = Absent" : "Read-only"}
+                      className={`w-full grid grid-cols-[auto_1fr_auto_auto] items-center gap-4 px-4 py-3 text-left transition-colors ${markStyle(mark)} ${isSaving ? "opacity-60" : ""} ${!canMarkAttendance ? "cursor-default" : ""}`}
                     >
                       {/* Row number + status icon */}
                       <div className="flex items-center gap-2 min-w-[2.5rem]">
@@ -439,7 +493,7 @@ export default function RollCallPage() {
                       <div className="pr-2">
                         {mark === "Present" && <Badge className="bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20 font-medium">Present</Badge>}
                         {mark === "Absent"  && <Badge className="bg-red-500/20 text-red-700 dark:text-red-400 border-red-500/30 hover:bg-red-500/20 font-medium">Absent</Badge>}
-                        {!mark && <span className="text-xs text-muted-foreground italic">Tap to mark</span>}
+                        {!mark && <span className="text-xs text-muted-foreground italic">{canMarkAttendance ? "Click: Present · Dbl-click: Absent" : "Unmarked"}</span>}
                       </div>
                     </button>
                   )
@@ -451,15 +505,17 @@ export default function RollCallPage() {
                 <span className="text-xs text-muted-foreground font-medium">
                   {counts.present} Present · {counts.absent} Absent · {counts.unmarked} Unmarked
                 </span>
-                <Button
-                  size="sm"
-                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm"
-                  onClick={submitAttendance}
-                  disabled={submitting || students.length === 0}
-                >
-                  {submitting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                  Submit & Sync VT Compliance
-                </Button>
+                {canMarkAttendance && (
+                  <Button
+                    size="sm"
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm"
+                    onClick={submitAttendance}
+                    disabled={submitting || students.length === 0}
+                  >
+                    {submitting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                    Submit & Sync VT Compliance
+                  </Button>
+                )}
               </div>
             </div>
           )}

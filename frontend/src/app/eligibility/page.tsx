@@ -9,6 +9,8 @@ import {
   BadgeAlert,
   CheckCircle2,
   Clock,
+  Eye,
+  FileDown,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -30,8 +32,9 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/components/ui/use-toast'
-import { apiFetch, getApiErrorMessage } from '@/lib/api'
+import { apiFetch, getApiErrorMessage, openAuthenticatedFile } from '@/lib/api'
 import { useAuth } from '@/lib/auth/context'
+import { can } from '@/lib/permissions'
 import { cn } from '@/lib/utils'
 import {
   AnimatedNumber,
@@ -81,8 +84,9 @@ function formatPct(value: number | string | null | undefined): string {
   return `${num.toFixed(1)}%`
 }
 
-function getAttendanceTone(value: number | string | null | undefined): { bar: string; text: string; dot: string } {
+function getAttendanceTone(value: number | string | null | undefined, thresholdPct: number = 50): { bar: string; text: string; dot: string } {
   const pct = parsePct(value)
+  const borderlineMin = Math.max(0, thresholdPct - 5)
   if (pct === null) {
     return {
       bar: 'bg-muted-foreground/35',
@@ -90,14 +94,14 @@ function getAttendanceTone(value: number | string | null | undefined): { bar: st
       dot: 'bg-muted-foreground/45',
     }
   }
-  if (pct >= 50) {
+  if (pct >= thresholdPct) {
     return {
       bar: 'bg-emerald-600 dark:bg-emerald-400',
       text: 'text-emerald-700 dark:text-emerald-400',
       dot: 'bg-emerald-600 dark:bg-emerald-400',
     }
   }
-  if (pct >= 45) {
+  if (pct >= borderlineMin) {
     return {
       bar: 'bg-amber-500 dark:bg-amber-400',
       text: 'text-amber-800 dark:text-amber-400',
@@ -207,11 +211,15 @@ function SummaryKpiCard({
 }
 
 export default function EligibilityPage() {
-  const { session, loading: authLoading } = useAuth()
+  const { session, loading: authLoading, role } = useAuth()
+  const canOverride = can(role, 'eligibility.override')
+  const canImport = can(role, 'attendance.import')
   const [exams, setExams] = useState<Exam[]>([])
   const [examId, setExamId] = useState<number | null>(null)
   const [examRecordCounts, setExamRecordCounts] = useState<Record<number, number>>({})
   const [records, setRecords] = useState<EligibilityRecord[]>([])
+  const [thresholdPct, setThresholdPct] = useState<50 | 75>(50)
+  const [updatingThreshold, setUpdatingThreshold] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -227,78 +235,79 @@ export default function EligibilityPage() {
   const filterLayoutId = useId()
   const { toast } = useToast()
 
-  // Initial load: fetch exams, inspect eligibility records in parallel, and default to
-  // the first exam returned that has eligibility records (otherwise the first exam).
-  // Initial examId stays null until exams load.
-  useEffect(() => {
-    if (authLoading || !session) {
-      return
-    }
-    let cancelled = false
+  const borderlineMin = Math.max(0, thresholdPct - 5)
 
-    async function bootstrapExams() {
-      setIsLoading(true)
-      setLoadError(null)
-      try {
-        const res = await apiFetch('/mst/exams', { bypassCache: true })
-        if (!res.ok) {
-          const msg = await getApiErrorMessage(res, 'Could not load examinations.')
-          throw new Error(msg)
-        }
-        const examList: Exam[] = await res.json()
-        if (cancelled) return
-
-        setExams(examList)
-
-        if (examList.length === 0) {
-          setExamId(null)
-          setRecords([])
-          setExamRecordCounts({})
-          setIsLoading(false)
-          return
-        }
-
-        const results = await Promise.all(
-          examList.map(async (exam) => {
-            try {
-              const r = await apiFetch(`/eligibility/${exam.id}`, { bypassCache: true })
-              if (!r.ok) return { id: exam.id, records: [] as EligibilityRecord[], ok: false }
-              const data: EligibilityRecord[] = await r.json()
-              return { id: exam.id, records: Array.isArray(data) ? data : [], ok: true }
-            } catch {
-              return { id: exam.id, records: [] as EligibilityRecord[], ok: false }
-            }
-          })
-        )
-        if (cancelled) return
-
-        const counts: Record<number, number> = {}
-        for (const item of results) {
-          counts[item.id] = item.records.length
-        }
-        setExamRecordCounts(counts)
-
-        if (!userSelectedExamRef.current) {
-          const firstWithRecords = results.find((item) => item.records.length > 0)
-          const chosen = firstWithRecords ?? results[0]
-          skipNextFetchForExamRef.current = chosen.id
-          setExamId(chosen.id)
-          setRecords(chosen.records)
-          setIsLoading(false)
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setLoadError(err instanceof Error ? err.message : 'Unable to reach the backend API.')
-          setIsLoading(false)
+  const bootstrapExams = useCallback(async (isManualRefresh = false) => {
+    if (authLoading || !session) return
+    if (isManualRefresh) setIsRefreshing(true)
+    else setIsLoading(true)
+    setLoadError(null)
+    try {
+      const [examRes, settingsRes] = await Promise.all([
+        apiFetch('/mst/exams', { bypassCache: true }),
+        apiFetch('/eligibility/settings', { bypassCache: true }).catch(() => null),
+      ])
+      if (settingsRes && settingsRes.ok) {
+        const cfg = await settingsRes.json().catch(() => null)
+        if (cfg && (cfg.threshold_pct === 50 || cfg.threshold_pct === 75)) {
+          setThresholdPct(cfg.threshold_pct)
         }
       }
-    }
+      if (!examRes.ok) {
+        const msg = await getApiErrorMessage(examRes, 'Could not load examinations.')
+        throw new Error(msg)
+      }
+      const examList: Exam[] = await examRes.json()
+      setExams(examList)
 
-    bootstrapExams()
-    return () => {
-      cancelled = true
+      if (examList.length === 0) {
+        setExamId(null)
+        setRecords([])
+        setExamRecordCounts({})
+        return
+      }
+
+      const results = await Promise.all(
+        examList.map(async (exam) => {
+          try {
+            const r = await apiFetch(`/eligibility/${exam.id}`, { bypassCache: true })
+            if (!r.ok) return { id: exam.id, records: [] as EligibilityRecord[], ok: false }
+            const data: EligibilityRecord[] = await r.json()
+            return { id: exam.id, records: Array.isArray(data) ? data : [], ok: true }
+          } catch {
+            return { id: exam.id, records: [] as EligibilityRecord[], ok: false }
+          }
+        })
+      )
+
+      const counts: Record<number, number> = {}
+      for (const item of results) {
+        counts[item.id] = item.records.length
+      }
+      setExamRecordCounts(counts)
+
+      if (!userSelectedExamRef.current) {
+        const firstWithRecords = results.find((item) => item.records.length > 0)
+        const chosen = firstWithRecords ?? results[0]
+        skipNextFetchForExamRef.current = chosen.id
+        setExamId(chosen.id)
+        setRecords(chosen.records)
+      } else if (examId !== null) {
+        const cur = results.find((item) => item.id === examId)
+        if (cur) setRecords(cur.records)
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to reach the backend API.')
+    } finally {
+      setIsLoading(false)
+      setIsRefreshing(false)
     }
-  }, [authLoading, session])
+  }, [authLoading, session, examId])
+
+  useEffect(() => {
+    if (authLoading || !session) return
+    bootstrapExams(false)
+  }, [authLoading, session, bootstrapExams])
 
   const fetchRecords = useCallback(
     async (targetExamId: number, options?: { isManualRefresh?: boolean }) => {
@@ -449,6 +458,48 @@ export default function EligibilityPage() {
 
   const hasActiveFilters = statusFilter !== 'all' || searchQuery.trim().length > 0
 
+  const handleThresholdSwitch = async (nextThreshold: 50 | 75) => {
+    if (!canOverride || nextThreshold === thresholdPct || updatingThreshold) return
+    setUpdatingThreshold(true)
+    try {
+      const res = await apiFetch('/eligibility/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ threshold_pct: nextThreshold }),
+      })
+      if (!res.ok) {
+        const msg = await getApiErrorMessage(res, 'Could not update eligibility threshold.')
+        throw new Error(msg)
+      }
+      setThresholdPct(nextThreshold)
+      toast({
+        title: `Eligibility threshold set to ${nextThreshold}%`,
+        description: `Borderline band updated to ${nextThreshold - 5}–${nextThreshold - 0.1}%. Eligibility recalculated.`,
+      })
+      await bootstrapExams(true)
+    } catch (err) {
+      toast({
+        title: 'Threshold update failed',
+        description: err instanceof Error ? err.message : 'Please try again.',
+        variant: 'destructive',
+      })
+    } finally {
+      setUpdatingThreshold(false)
+    }
+  }
+
+  const downloadEligibilityPdf = async (filter: 'eligible' | 'not_eligible') => {
+    if (examId === null) return
+    try {
+      await openAuthenticatedFile(`/pdf/eligibility/${examId}?filter=${filter}`)
+    } catch (err) {
+      toast({
+        title: 'PDF export failed',
+        description: err instanceof Error ? err.message : 'Could not download eligibility PDF.',
+        variant: 'destructive',
+      })
+    }
+  }
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="max-w-7xl mx-auto space-y-6 pb-10">
@@ -457,15 +508,54 @@ export default function EligibilityPage() {
         <RevealItem delay={0}>
           <header className="flex flex-col gap-4 pb-5 border-b border-border lg:flex-row lg:items-end lg:justify-between">
             <div className="space-y-1.5 min-w-0">
-              <h1 className="font-display text-2xl sm:text-[28px] font-semibold tracking-[-0.025em] text-foreground leading-tight">
-                MST Eligibility
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display text-2xl sm:text-[28px] font-semibold tracking-[-0.025em] text-foreground leading-tight">
+                  MST Eligibility
+                </h1>
+                {!canOverride && (
+                  <Badge variant="outline" className="gap-1.5 text-xs">
+                    <Eye className="h-3.5 w-3.5" />
+                    Read-only view
+                  </Badge>
+                )}
+              </div>
               <p className="text-sm text-muted-foreground max-w-2xl leading-relaxed">
-                Audit student attendance eligibility against the 50% threshold (45–49.9% borderline) and manage HOD overrides.
+                Audit student attendance eligibility against the {thresholdPct}% threshold ({borderlineMin}–{thresholdPct - 0.1}% borderline){canOverride ? ' and manage HOD overrides.' : '.'}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {/* Persisted Threshold 50% / 75% Switch */}
+              <div
+                className="inline-flex items-center rounded-md border border-border bg-card p-0.5 h-9"
+                role="group"
+                aria-label="Attendance threshold percentage"
+              >
+                <span className="px-2 text-[11px] font-medium text-muted-foreground hidden sm:inline">
+                  Min %
+                </span>
+                {([50, 75] as const).map((pctOption) => {
+                  const active = thresholdPct === pctOption
+                  return (
+                    <button
+                      key={pctOption}
+                      type="button"
+                      disabled={!canOverride || updatingThreshold}
+                      onClick={() => handleThresholdSwitch(pctOption)}
+                      className={cn(
+                        'px-2.5 h-7 rounded text-xs font-mono font-medium transition-colors',
+                        active
+                          ? 'bg-primary text-primary-foreground shadow-sm'
+                          : 'text-muted-foreground hover:text-foreground',
+                        !canOverride && 'cursor-default opacity-80'
+                      )}
+                    >
+                      {pctOption}%
+                    </button>
+                  )
+                })}
+              </div>
+
               {exams.length > 0 && (
                 <Select
                   value={examId !== null ? String(examId) : ''}
@@ -523,10 +613,32 @@ export default function EligibilityPage() {
               <Button
                 variant="outline"
                 size="sm"
+                className="h-9 gap-1.5 text-xs"
+                disabled={examId === null}
+                onClick={() => downloadEligibilityPdf('eligible')}
+              >
+                <FileDown className="h-3.5 w-3.5" />
+                Eligible PDF
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-9 gap-1.5 text-xs"
+                disabled={examId === null}
+                onClick={() => downloadEligibilityPdf('not_eligible')}
+              >
+                <FileDown className="h-3.5 w-3.5" />
+                Not Eligible PDF
+              </Button>
+
+              <Button
+                variant="outline"
+                size="sm"
                 className="h-9 gap-1.5 transition-colors duration-200"
-                disabled={examId === null || isRefreshing || isLoading}
+                disabled={isRefreshing || isLoading}
                 onClick={() => {
                   if (examId !== null) fetchRecords(examId, { isManualRefresh: true })
+                  else bootstrapExams(true)
                 }}
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', isRefreshing && 'animate-spin')} />
@@ -572,7 +684,7 @@ export default function EligibilityPage() {
             <SummaryKpiCard
               label="Eligible"
               value={counts.eligible}
-              sub={totalCount > 0 ? `${eligiblePct}% meeting 50% threshold` : 'No evaluated students'}
+              sub={totalCount > 0 ? `${eligiblePct}% meeting ${thresholdPct}% threshold` : 'No evaluated students'}
               icon={CheckCircle2}
               dotClass="bg-emerald-600 dark:bg-emerald-400"
               barPct={eligiblePct}
@@ -582,7 +694,7 @@ export default function EligibilityPage() {
             <SummaryKpiCard
               label="Borderline"
               value={counts.borderline}
-              sub={totalCount > 0 ? `${borderlinePct}% in 45–49.9% band` : 'Review band'}
+              sub={totalCount > 0 ? `${borderlinePct}% in ${borderlineMin}–${thresholdPct - 0.1}% band` : 'Review band'}
               icon={Clock}
               dotClass="bg-amber-500 dark:bg-amber-400"
               barPct={borderlinePct}
@@ -592,7 +704,7 @@ export default function EligibilityPage() {
             <SummaryKpiCard
               label="Not eligible"
               value={counts.ineligible}
-              sub={totalCount > 0 ? `${ineligiblePct}% below 45% threshold` : 'Below threshold'}
+              sub={totalCount > 0 ? `${ineligiblePct}% below ${borderlineMin}% threshold` : 'Below threshold'}
               icon={BadgeAlert}
               dotClass="bg-rose-600 dark:bg-rose-400"
               barPct={ineligiblePct}
@@ -745,12 +857,14 @@ export default function EligibilityPage() {
                       Upload an attendance workbook to create an examination and compute student eligibility.
                     </p>
                   </div>
-                  <Link
-                    href="/attendance/upload"
-                    className={cn(buttonVariants({ size: 'sm' }), 'mt-1 h-8 text-xs')}
-                  >
-                    Upload attendance
-                  </Link>
+                  {canImport && (
+                    <Link
+                      href="/attendance/upload"
+                      className={cn(buttonVariants({ size: 'sm' }), 'mt-1 h-8 text-xs')}
+                    >
+                      Upload attendance
+                    </Link>
+                  )}
                 </div>
               ) : records.length === 0 ? (
                 <div className="py-16 px-6 text-center flex flex-col items-center gap-3">
@@ -777,21 +891,23 @@ export default function EligibilityPage() {
                         >
                           Switch to {alternativeExamWithRecords.label}
                         </Button>
-                        <Link
-                          href="/attendance/upload"
-                          className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'h-8 text-xs')}
-                        >
-                          Upload attendance
-                        </Link>
+                        {canImport && (
+                          <Link
+                            href="/attendance/upload"
+                            className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'h-8 text-xs')}
+                          >
+                            Upload attendance
+                          </Link>
+                        )}
                       </>
-                    ) : (
+                    ) : canImport ? (
                       <Link
                         href="/attendance/upload"
                         className={cn(buttonVariants({ size: 'sm' }), 'h-8 text-xs')}
                       >
                         Upload attendance
                       </Link>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               ) : filteredRecords.length === 0 ? (
@@ -840,18 +956,20 @@ export default function EligibilityPage() {
                       <TableHead className="px-3 py-2.5 h-9 text-xs font-medium text-muted-foreground">
                         Status
                       </TableHead>
-                      <TableHead className="px-5 py-2.5 h-9 text-xs font-medium text-muted-foreground text-right">
-                        Action
-                      </TableHead>
+                      {canOverride && (
+                        <TableHead className="px-5 py-2.5 h-9 text-xs font-medium text-muted-foreground text-right">
+                          Action
+                        </TableHead>
+                      )}
                     </TableRow>
                   </TableHeader>
                   <TableBody className="divide-y divide-border/50">
                     {filteredRecords.map((record) => {
                       const overallNum = parsePct(record.overall_pct)
                       const lowestNum = parsePct(record.lowest_subject_pct)
-                      const overallTone = getAttendanceTone(overallNum)
-                      const lowestTone = getAttendanceTone(lowestNum)
-                      const isLowestRisk = lowestNum !== null && lowestNum < 50
+                      const overallTone = getAttendanceTone(overallNum, thresholdPct)
+                      const lowestTone = getAttendanceTone(lowestNum, thresholdPct)
+                      const isLowestRisk = lowestNum !== null && lowestNum < thresholdPct
                       return (
                         <TableRow
                           key={record.id}
@@ -896,9 +1014,9 @@ export default function EligibilityPage() {
                                 <span
                                   className={cn('h-1.5 w-1.5 rounded-full shrink-0', lowestTone.dot)}
                                   title={
-                                    lowestNum < 45
-                                      ? 'Subject below 45%'
-                                      : 'Subject in 45–49.9% borderline band'
+                                    lowestNum < borderlineMin
+                                      ? `Subject below ${borderlineMin}%`
+                                      : `Subject in ${borderlineMin}–${thresholdPct - 0.1}% borderline band`
                                   }
                                 />
                               )}
@@ -917,16 +1035,18 @@ export default function EligibilityPage() {
                               )}
                             </div>
                           </TableCell>
-                          <TableCell className="px-5 py-3 text-right">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleOverrideClick(record)}
-                              className="h-7 px-2.5 text-xs font-medium transition-colors duration-150"
-                            >
-                              {record.override ? 'Edit override' : 'Override'}
-                            </Button>
-                          </TableCell>
+                          {canOverride && (
+                            <TableCell className="px-5 py-3 text-right">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => handleOverrideClick(record)}
+                                className="h-7 px-2.5 text-xs font-medium transition-colors duration-150"
+                              >
+                                {record.override ? 'Edit override' : 'Override'}
+                              </Button>
+                            </TableCell>
+                          )}
                         </TableRow>
                       )
                     })}
@@ -1002,7 +1122,7 @@ export default function EligibilityPage() {
                               <span
                                 className={cn(
                                   'font-mono tabular-nums font-semibold mt-0.5 block',
-                                  getAttendanceTone(selectedRecord.overall_pct).text
+                                  getAttendanceTone(selectedRecord.overall_pct, thresholdPct).text
                                 )}
                               >
                                 {formatPct(selectedRecord.overall_pct)}
@@ -1013,7 +1133,7 @@ export default function EligibilityPage() {
                               <span
                                 className={cn(
                                   'font-mono tabular-nums font-semibold mt-0.5 block',
-                                  getAttendanceTone(selectedRecord.lowest_subject_pct).text
+                                  getAttendanceTone(selectedRecord.lowest_subject_pct, thresholdPct).text
                                 )}
                               >
                                 {formatPct(selectedRecord.lowest_subject_pct)}

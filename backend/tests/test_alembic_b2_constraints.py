@@ -1,5 +1,6 @@
 import os
 import tempfile
+from types import SimpleNamespace
 import pytest
 from alembic.config import Config
 from alembic import command
@@ -20,21 +21,51 @@ def get_alembic_config(db_url: str) -> Config:
 
 
 def setup_prereq_data(session):
-    cls = models.Class(name="CS-A", branch="CSE", year=3, section="A")
-    session.add(cls)
-    session.flush()
+    """Seed prerequisite Class, Student, and MstExam rows via 001-compatible SQL."""
+    cls_id = session.execute(
+        text(
+            "INSERT INTO classes (name, branch, year, section) "
+            "VALUES ('CS-A', 'CSE', 3, 'A') RETURNING id"
+        )
+    ).scalar_one()
 
-    s1 = models.Student(roll_number="0801CS211001", name="Alice", class_id=cls.id)
-    s2 = models.Student(roll_number="0801CS211002", name="Bob", class_id=cls.id)
-    session.add_all([s1, s2])
-    session.flush()
+    s1_id = session.execute(
+        text(
+            "INSERT INTO students (roll_number, name, class_id) "
+            "VALUES ('0801CS211001', 'Alice', :cid) RETURNING id"
+        ),
+        {"cid": cls_id},
+    ).scalar_one()
+    s2_id = session.execute(
+        text(
+            "INSERT INTO students (roll_number, name, class_id) "
+            "VALUES ('0801CS211002', 'Bob', :cid) RETURNING id"
+        ),
+        {"cid": cls_id},
+    ).scalar_one()
 
-    e1 = models.MstExam(label="MST-1", class_id=cls.id)
-    e2 = models.MstExam(label="MST-2", class_id=cls.id)
-    session.add_all([e1, e2])
-    session.flush()
+    e1_id = session.execute(
+        text(
+            "INSERT INTO mst_exams (label, class_id) "
+            "VALUES ('MST-1', :cid) RETURNING id"
+        ),
+        {"cid": cls_id},
+    ).scalar_one()
+    e2_id = session.execute(
+        text(
+            "INSERT INTO mst_exams (label, class_id) "
+            "VALUES ('MST-2', :cid) RETURNING id"
+        ),
+        {"cid": cls_id},
+    ).scalar_one()
 
-    return cls, s1, s2, e1, e2
+    return (
+        SimpleNamespace(id=cls_id),
+        SimpleNamespace(id=s1_id),
+        SimpleNamespace(id=s2_id),
+        SimpleNamespace(id=e1_id),
+        SimpleNamespace(id=e2_id),
+    )
 
 
 def test_b2_eligibility_uniqueness_enforcement():

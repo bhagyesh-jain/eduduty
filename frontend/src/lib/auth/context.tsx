@@ -24,7 +24,13 @@ const AuthContext = createContext<AuthContextType>({
   signOut: async () => {},
 })
 
-const PUBLIC_ROUTES = ['/login']
+const PUBLIC_ROUTES = ['/login', '/reset-password']
+
+function normalizeRoute(path: string | null | undefined): string {
+  if (!path) return '/'
+  const trimmed = path.replace(/\/+$/, '')
+  return trimmed || '/'
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
@@ -43,12 +49,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const syncMeProfile = async (accessToken: string) => {
       if (lastMeToken === accessToken) return
-      lastMeToken = accessToken
       try {
         const meRes = await fetch(`${apiBase}/auth/me`, {
           headers: { Authorization: `Bearer ${accessToken}` },
+          cache: 'no-store',
         })
         if (meRes.ok && isMounted) {
+          lastMeToken = accessToken
           const me = await meRes.json()
           if (me?.role) setRole(me.role)
           if (me && 'faculty_id' in me) setFacultyId(me.faculty_id ?? null)
@@ -136,9 +143,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // 3. Protected route guard
   useEffect(() => {
     if (!loading) {
-      const isPublicRoute = PUBLIC_ROUTES.includes(pathname)
+      const isPublicRoute = PUBLIC_ROUTES.includes(normalizeRoute(pathname))
       if (!session && !isPublicRoute) {
-        router.push('/login')
+        router.replace('/login')
       }
     }
   }, [loading, session, pathname, router])

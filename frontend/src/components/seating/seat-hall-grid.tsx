@@ -9,6 +9,8 @@ export type HallSeatStudent = {
   roll_number: string
   name: string
   batch_number: number | null
+  class_name?: string | null
+  year?: number | null
   status?: string | null
   is_borderline?: boolean
   eligibility_status?: string | null
@@ -199,6 +201,11 @@ function SeatSlotButton({
         <div className="text-[11px] text-muted-foreground leading-tight truncate mt-0.5">
           {student.name}
         </div>
+        {student.class_name && (
+          <div className="text-[9px] font-mono text-muted-foreground/80 truncate mt-0.5">
+            {student.class_name}{student.year ? ` · Yr ${student.year}` : ""}
+          </div>
+        )}
       </div>
     </button>
   )
@@ -290,7 +297,11 @@ export function SeatHallGrid({
               <div
                 className={cn(
                   "grid grid-cols-1 gap-2.5 sm:gap-3",
-                  columnsPerRow >= 3 ? "sm:grid-cols-2 lg:grid-cols-3" : "md:grid-cols-2"
+                  columnsPerRow >= 4
+                    ? "sm:grid-cols-2 lg:grid-cols-4"
+                    : columnsPerRow >= 3
+                    ? "sm:grid-cols-2 lg:grid-cols-3"
+                    : "md:grid-cols-2"
                 )}
               >
                 {rowSeats.map((seat, colIdx) => {

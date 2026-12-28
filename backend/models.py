@@ -1,15 +1,20 @@
-from sqlalchemy import Boolean, Column, Integer, String, Numeric, ForeignKey, SmallInteger, Date, DateTime, text, UniqueConstraint
+from sqlalchemy import Boolean, Column, Integer, String, Numeric, ForeignKey, SmallInteger, Date, DateTime, text, UniqueConstraint, CheckConstraint
 from sqlalchemy.orm import relationship
 from database import Base
 import datetime
 
 class Class(Base):
     __tablename__ = "classes"
+    __table_args__ = (
+        CheckConstraint("year >= 1 AND year <= 4", name="ck_classes_year_range"),
+    )
+
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(20), unique=True, nullable=False)
     branch = Column(String(50), nullable=False)
     year = Column(SmallInteger, nullable=False)
     section = Column(String(10))
+    active = Column(Boolean, default=True, server_default=text("true"), nullable=False)
 
 class Student(Base):
     __tablename__ = "students"
@@ -23,6 +28,13 @@ class Student(Base):
 
 class Faculty(Base):
     __tablename__ = "faculty"
+    __table_args__ = (
+        CheckConstraint(
+            "max_duties_per_day IS NULL OR (max_duties_per_day >= 0 AND max_duties_per_day <= 10)",
+            name="ck_faculty_max_duties_range",
+        ),
+    )
+
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), nullable=False)
     department = Column(String(50))
@@ -30,6 +42,7 @@ class Faculty(Base):
     exempt_reason = Column(String(200))
     max_duties_per_day = Column(SmallInteger, default=2)
     abbreviation = Column(String(10), unique=True)          # e.g. 'VK', 'MG' — from timetable legend
+    active = Column(Boolean, default=True, server_default=text("true"), nullable=False)
 
 class Subject(Base):
     __tablename__ = "subjects"
@@ -73,6 +86,7 @@ class MstExam(Base):
     exam_date = Column(Date)
     time_slot = Column(String(20))
     class_id = Column(Integer, ForeignKey("classes.id"))
+    active = Column(Boolean, default=True, server_default=text("true"), nullable=False)
 
 class MstEligibility(Base):
     __tablename__ = "mst_eligibility"
@@ -104,9 +118,14 @@ class MstAttempt(Base):
 
 class Room(Base):
     __tablename__ = "rooms"
+    __table_args__ = (
+        CheckConstraint("capacity IS NULL OR capacity > 0", name="ck_rooms_capacity_positive"),
+    )
+
     id = Column(Integer, primary_key=True, index=True)
     room_number = Column(String(20), nullable=False)
     capacity = Column(Integer)
+    active = Column(Boolean, default=True, server_default=text("true"), nullable=False)
 
 class Seat(Base):
     __tablename__ = "seats"

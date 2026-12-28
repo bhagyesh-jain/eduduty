@@ -10,6 +10,12 @@ import { Button } from "@/components/ui/button"
 import { useAuth } from "@/lib/auth/context"
 import { getFilteredNavLinks } from "@/lib/nav"
 
+function normalizePath(path: string | null | undefined): string {
+  if (!path) return "/"
+  const trimmed = path.replace(/\/+$/, "")
+  return trimmed || "/"
+}
+
 export function MobileNav() {
   const [isOpen, setIsOpen] = useState(false)
   const pathname = usePathname()
@@ -50,11 +56,15 @@ export function MobileNav() {
     }
   }, [isOpen])
 
-  if (pathname === "/login") {
+  const normPath = normalizePath(pathname)
+  if (normPath === "/login" || normPath === "/reset-password") {
     return null
   }
 
   const navLinks = getFilteredNavLinks(role)
+  const activeHref = navLinks
+    .filter(({ href }) => normPath === href || normPath.startsWith(href + "/"))
+    .sort((a, b) => b.href.length - a.href.length)[0]?.href
 
   return (
     <>
@@ -66,7 +76,7 @@ export function MobileNav() {
           </div>
           <div>
             <span className="font-bold tracking-tight text-sm">EduDuty</span>
-            <span className="text-xs text-muted-foreground ml-1.5 hidden sm:inline">MST Operations</span>
+            <span className="text-xs text-muted-foreground ml-1.5 hidden sm:inline">MST Operations Portal</span>
           </div>
         </div>
 
@@ -113,7 +123,7 @@ export function MobileNav() {
                 </div>
                 <div>
                   <h2 className="text-sm font-bold tracking-tight">EduDuty</h2>
-                  <p className="text-[11px] text-muted-foreground">MST Operations</p>
+                  <p className="text-[11px] text-muted-foreground">MST Operations Portal</p>
                 </div>
               </div>
               <Button
@@ -129,16 +139,17 @@ export function MobileNav() {
             </div>
 
             {/* Navigation links */}
-            <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+            <nav aria-label="Mobile navigation" className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
               {navLinks.map(({ href, label, icon: Icon }) => {
-                const active = pathname === href || pathname.startsWith(href + "/")
+                const active = href === activeHref
                 return (
                   <Link
                     key={href}
                     href={href}
+                    aria-current={active ? "page" : undefined}
                     onClick={() => setIsOpen(false)}
                     className={cn(
-                      "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors min-h-[44px]",
+                      "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors min-h-[44px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
                         ? "bg-primary text-primary-foreground shadow-sm font-semibold"
                         : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"

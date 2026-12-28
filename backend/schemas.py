@@ -62,6 +62,10 @@ class MstEligibilityBase(BaseModel):
     override_reason: Optional[str] = None
     override_by: Optional[int] = None
 
+class EligibilitySettingsUpdate(BaseModel):
+    threshold_pct: int  # 50 or 75
+
+
 class MstEligibilityOut(MstEligibilityBase):
     id: int
     
@@ -173,8 +177,18 @@ class MstExamOut(BaseModel):
     class Config:
         from_attributes = True
 
+class ClassUpdate(BaseModel):
+    name: Optional[str] = None
+    branch: Optional[str] = None
+    year: Optional[int] = None
+    section: Optional[str] = None
+
 class RoomCreate(BaseModel):
     room_number: str
+    capacity: Optional[int] = None
+
+class RoomUpdate(BaseModel):
+    room_number: Optional[str] = None
     capacity: Optional[int] = None
 
 class RoomOut(BaseModel):
@@ -187,12 +201,18 @@ class RoomOut(BaseModel):
 class SeatingGenerateIn(BaseModel):
     mst_exam_id: int
     room_ids: list[int]
+    pairing_mode: str = "same_year_batch"  # "same_year_batch" | "different_year" | "single"
+    secondary_mst_exam_id: Optional[int] = None
+    benches_per_room: Optional[int] = None
+    columns: Optional[int] = None
 
 class SeatStudentOut(BaseModel):
     id: int
     roll_number: str
     name: str
     batch_number: Optional[int] = None
+    class_name: Optional[str] = None
+    year: Optional[int] = None
 
 class SeatOut(BaseModel):
     id: int
@@ -252,6 +272,11 @@ class DutyAssignIn(BaseModel):
     mst_exam_id: int
     room_id: int
     faculty_id: int
+    duty_id: Optional[int] = None
+
+class DutyMarkAbsentIn(BaseModel):
+    reason: str
+    replacement_faculty_id: Optional[int] = None
 
 class DutyOut(BaseModel):
     id: int
@@ -260,6 +285,7 @@ class DutyOut(BaseModel):
     faculty_id: Optional[int] = None
     faculty_name: Optional[str] = None
     status: str
+    replaced_from: Optional[str] = None
 
 class FacultyExamStatusOut(BaseModel):
     faculty_id: int
@@ -268,3 +294,28 @@ class FacultyExamStatusOut(BaseModel):
     department: Optional[str] = None
     status: str  # 'Available' | 'Teaching' | 'On duty' | 'Exempt'
     reason: str
+
+
+class UserLoginAssignIn(BaseModel):
+    email: str
+    name: Optional[str] = None
+    role: str = "FACULTY"
+    faculty_id: Optional[int] = None
+
+
+class UserRoleUpdateIn(BaseModel):
+    name: Optional[str] = None
+    role: Optional[str] = None
+    faculty_id: Optional[int] = None
+    clear_faculty_link: bool = False
+
+
+class UserOut(BaseModel):
+    id: int
+    email: Optional[str] = None
+    name: str
+    role: str
+    faculty_id: Optional[int] = None
+    faculty_name: Optional[str] = None
+    supabase_uid: Optional[str] = None
+    linked_status: str = "pending"
