@@ -411,35 +411,35 @@ STRUCTURED_REPORTING_OPS = {
     "get_eligibility_summary": {
         "description": "Aggregated count of eligible, borderline, ineligible, and missing students per class/exam.",
         "view": "ai_eligibility_summary",
-        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
         "pii": False,
         "allowed_args": {"class_name", "mst_label"},
     },
     "get_attendance_summary": {
         "description": "Per-student overall and lowest subject attendance percentages.",
         "view": "ai_attendance_summary",
-        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
         "pii": True,
         "allowed_args": {"class_name", "roll_number", "min_pct", "max_pct"},
     },
     "get_vt_candidates": {
         "description": "List students flagged for Virtual Test candidates based on MST status.",
         "view": "ai_vt_candidates",
-        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
         "pii": True,
         "allowed_args": {"class_name", "roll_number"},
     },
     "get_duty_roster": {
         "description": "Invigilation duty allocation details per exam date, room, and faculty.",
         "view": "ai_duty_roster",
-        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
         "pii": True,
         "allowed_args": {"mst_label", "room_number", "faculty_name"},
     },
     "get_vt_follow_up_status": {
         "description": "VT follow-up statuses, appearance records, and override reasons.",
         "view": "v_vt_follow_up_status",
-        "permitted_roles": {"ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
         "pii": True,
         "allowed_args": {"class_name", "roll_number", "final_status"},
     },
@@ -1244,7 +1244,10 @@ def _heuristic_answer(
                 _inject_pg_identity_context(conn, current_user)
             classes_with_data = []
 
-        all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes WHERE active IS TRUE ORDER BY name")).fetchall()]
+        if not is_pg:
+            all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes WHERE active IS TRUE ORDER BY name")).fetchall()]
+        else:
+            all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes ORDER BY name")).fetchall()]
         if scope_class_names is not None:
             classes_with_data = [c for c in classes_with_data if c in scope_class_names]
             all_classes_in_db = [c for c in all_classes_in_db if c in scope_class_names]
@@ -1534,7 +1537,10 @@ def _heuristic_answer(
                 params
             ).fetchall()
 
-            exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams WHERE active IS TRUE ORDER BY id")).fetchall()
+            if not is_pg:
+                exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams WHERE active IS TRUE ORDER BY id")).fetchall()
+            else:
+                exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams ORDER BY id")).fetchall()
 
             if rows:
                 total_eligible = sum(int(dict(r._mapping).get("eligible_count") or 0) for r in rows)
@@ -1627,9 +1633,9 @@ def _heuristic_answer(
             }
 
         # ── Handler 10: General Intelligent Fallback ──────────────────────────
-        total_students = conn.execute(text("SELECT COUNT(*) FROM students")).scalar() or 0
-        total_classes = conn.execute(text("SELECT COUNT(*) FROM classes")).scalar() or 0
-        total_rooms = conn.execute(text("SELECT COUNT(*) FROM rooms")).scalar() or 0
+        total_students = conn.execute(text("SELECT COUNT(id) FROM students")).scalar() or 0
+        total_classes = conn.execute(text("SELECT COUNT(id) FROM classes")).scalar() or 0
+        total_rooms = conn.execute(text("SELECT COUNT(id) FROM rooms")).scalar() or 0
         return {
             "type": "answer",
             "content": (

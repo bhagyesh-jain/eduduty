@@ -85,3 +85,53 @@ def test_vt_compulsory_absent_both_mst_gated_until_both_done(client, db):
     pdf_res = client.get(f"/follow-up/export-pdf?class_id={cls.id}", headers=headers)
     assert pdf_res.status_code == 200
     assert pdf_res.content.startswith(b"%PDF-")
+
+
+def test_vt_mixed_eligibility_class_not_deadlocked(client, db):
+    """Ensure a mixed-eligibility class (Eligible + debarred Not eligible) unlocks VT gate once markable students finish both MSTs."""
+    cls = models.Class(name="2IT-Mixed", branch="IT", year=2)
+    db.add(cls)
+    db.flush()
+
+    ex1 = models.MstExam(label="MST-1", class_id=cls.id, exam_date=datetime.date(2026, 10, 14), time_slot="10:30-12:00", active=True)
+    ex2 = models.MstExam(label="MST-2", class_id=cls.id, exam_date=datetime.date(2026, 12, 21), time_slot="11:00-13:00", active=True)
+    db.add_all([ex1, ex2])
+    db.flush()
+
+    s_elig = models.Student(roll_number="0827IT240001", name="Eligible Absent", class_id=cls.id, active=True)
+    s_debar1 = models.Student(roll_number="0827IT240002", name="Debarred Low", class_id=cls.id, active=True)
+    s_debar2 = models.Student(roll_number="0827IT240003", name="Debarred Very Low", class_id=cls.id, active=True)
+    db.add_all([s_elig, s_debar1, s_debar2])
+    db.flush()
+
+    for ex in (ex1, ex2):
+        db.add_all([
+            models.MstEligibility(student_id=s_elig.id, mst_exam_id=ex.id, overall_pct=90.0, lowest_subject_pct=85.0, status="Eligible"),
+            models.MstEligibility(student_id=s_debar1.id, mst_exam_id=ex.id, overall_pct=35.0, lowest_subject_pct=30.0, status="Not eligible"),
+            models.MstEligibility(student_id=s_debar2.id, mst_exam_id=ex.id, overall_pct=20.0, lowest_subject_pct=15.0, status="Not eligible"),
+        ])
+    db.commit()
+
+    headers = _auth_headers()
+    # Roll call rejects debarred students with 403
+    assert client.post("/mst/attendance/mark", json={"mst_exam_id": ex1.id, "student_id": s_debar1.id, "status": "Absent"}, headers=headers).status_code == 403
+
+    # Marking eligible/markable student in MST-1 leaves MST-2 gated (409)
+    assert client.post("/mst/attendance/mark", json={"mst_exam_id": ex1.id, "student_id": s_elig.id, "status": "Absent"}, headers=headers).status_code == 200
+    assert client.get(f"/follow-up/export-pdf?class_id={cls.id}", headers=headers).status_code == 409
+
+    # Marking eligible/markable student in MST-2 unlocks the mixed-class VT gate cleanly!
+    assert client.post("/mst/attendance/mark", json={"mst_exam_id": ex2.id, "student_id": s_elig.id, "status": "Absent"}, headers=headers).status_code == 200
+
+    stats = client.get(f"/follow-up/stats?class_id={cls.id}", headers=headers).json()
+    assert stats["mst_1_marked"] == 1
+    assert stats["mst_1_total"] == 1
+    assert stats["mst_2_marked"] == 1
+    assert stats["mst_2_total"] == 1
+    assert stats["mst_1_completed"] is True
+    assert stats["mst_2_completed"] is True
+    assert stats["both_msts_completed"] is True
+
+    pdf_res = client.get(f"/follow-up/export-pdf?class_id={cls.id}", headers=headers)
+    assert pdf_res.status_code == 200
+    assert pdf_res.content.startswith(b"%PDF-")

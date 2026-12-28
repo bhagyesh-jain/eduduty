@@ -2829,25 +2829,83 @@ def list_follow_up(
 
 
 def _vt_gate_status(db: Session, class_id: int | None = None) -> dict:
-    """Compute whether both MST-1 and MST-2 roll calls are completed before unlocking VT finalization/export."""
+    """
+    Compute whether both MST-1 and MST-2 roll calls are completed before unlocking VT finalization/export.
+    Denominator aligns with get_rollcall() / mark_attendance(): only markable students
+    (pass is_student_seated_or_markable when eligibility exists, or all active students before eligibility)
+    must be recorded for each exam so attendance-debarred students never deadlock the VT gate.
+    """
     q_studs = db.query(models.Student).filter(models.Student.active.is_(True))
     if class_id:
         q_studs = q_studs.filter(models.Student.class_id == class_id)
     students = q_studs.all()
     total_students = len(students)
 
-    mst1_marked = 0
-    mst2_marked = 0
+    rule = db.query(models.SystemRule).filter_by(key="seat_min_pct").first()
+    seat_min_pct = float(rule.value) if rule and rule.value else 45.0
+
+    # Collect referenced MST-1 / MST-2 exam IDs once
+    student_exams: list[tuple[models.Student, Optional[models.MstExam], Optional[models.MstExam]]] = []
+    exam_ids: set[int] = set()
+    ex1_ids: set[int] = set()
+    ex2_ids: set[int] = set()
     for stu in students:
         ex1 = crud._find_mst_exam(db, stu, "MST-1")
         ex2 = crud._find_mst_exam(db, stu, "MST-2")
-        if crud._appeared(db, stu.id, ex1) is not None:
-            mst1_marked += 1
-        if crud._appeared(db, stu.id, ex2) is not None:
-            mst2_marked += 1
+        student_exams.append((stu, ex1, ex2))
+        if ex1 is not None:
+            exam_ids.add(ex1.id)
+            ex1_ids.add(ex1.id)
+        if ex2 is not None:
+            exam_ids.add(ex2.id)
+            ex2_ids.add(ex2.id)
 
-    mst_1_completed = total_students > 0 and mst1_marked >= total_students
-    mst_2_completed = total_students > 0 and mst2_marked >= total_students
+    elig_count_by_exam: dict[int, int] = {}
+    elig_by_exam_student: dict[tuple[int, int], models.MstEligibility] = {}
+    if exam_ids:
+        for eid in exam_ids:
+            elig_count_by_exam[eid] = 0
+        for el in db.query(models.MstEligibility).filter(models.MstEligibility.mst_exam_id.in_(exam_ids)).all():
+            elig_count_by_exam[el.mst_exam_id] = elig_count_by_exam.get(el.mst_exam_id, 0) + 1
+            elig_by_exam_student[(el.mst_exam_id, el.student_id)] = el
+
+    mst1_marked = 0
+    mst1_total = 0
+    mst2_marked = 0
+    mst2_total = 0
+    for stu, ex1, ex2 in student_exams:
+        if ex1 is not None:
+            appeared1 = crud._appeared(db, stu.id, ex1)
+            if appeared1 is not None:
+                mst1_marked += 1
+                mst1_total += 1
+            elif elig_count_by_exam.get(ex1.id, 0) == 0:
+                mst1_total += 1
+            else:
+                markable1, _ = is_student_seated_or_markable(elig_by_exam_student.get((ex1.id, stu.id)), seat_min_pct)
+                if markable1:
+                    mst1_total += 1
+
+        if ex2 is not None:
+            appeared2 = crud._appeared(db, stu.id, ex2)
+            if appeared2 is not None:
+                mst2_marked += 1
+                mst2_total += 1
+            elif elig_count_by_exam.get(ex2.id, 0) == 0:
+                mst2_total += 1
+            else:
+                markable2, _ = is_student_seated_or_markable(elig_by_exam_student.get((ex2.id, stu.id)), seat_min_pct)
+                if markable2:
+                    mst2_total += 1
+
+    ex1_has_elig = any(elig_count_by_exam.get(eid, 0) > 0 for eid in ex1_ids)
+    ex2_has_elig = any(elig_count_by_exam.get(eid, 0) > 0 for eid in ex2_ids)
+    mst_1_completed = total_students > 0 and bool(ex1_ids) and (
+        (mst1_total > 0 and mst1_marked >= mst1_total) or (mst1_total == 0 and ex1_has_elig)
+    )
+    mst_2_completed = total_students > 0 and bool(ex2_ids) and (
+        (mst2_total > 0 and mst2_marked >= mst2_total) or (mst2_total == 0 and ex2_has_elig)
+    )
     both_msts_completed = mst_1_completed and mst_2_completed
 
     if total_students == 0:
@@ -2856,18 +2914,20 @@ def _vt_gate_status(db: Session, class_id: int | None = None) -> dict:
         gate_reason = "Both MST-1 and MST-2 roll calls are complete. Compulsory VT roster is unlocked."
     elif not mst_1_completed and not mst_2_completed:
         gate_reason = (
-            f"Gated: awaiting MST-1 ({mst1_marked}/{total_students}) and "
-            f"MST-2 ({mst2_marked}/{total_students}) roll-call completion."
+            f"Gated: awaiting MST-1 ({mst1_marked}/{mst1_total}) and "
+            f"MST-2 ({mst2_marked}/{mst2_total}) roll-call completion."
         )
     elif not mst_1_completed:
-        gate_reason = f"Gated: MST-1 roll call incomplete ({mst1_marked}/{total_students} marked)."
+        gate_reason = f"Gated: MST-1 roll call incomplete ({mst1_marked}/{mst1_total} marked)."
     else:
-        gate_reason = f"Gated: awaiting MST-2 roll call completion ({mst2_marked}/{total_students} marked)."
+        gate_reason = f"Gated: awaiting MST-2 roll call completion ({mst2_marked}/{mst2_total} marked)."
 
     return {
         "total_students": total_students,
         "mst_1_marked": mst1_marked,
+        "mst_1_total": mst1_total,
         "mst_2_marked": mst2_marked,
+        "mst_2_total": mst2_total,
         "mst_1_completed": mst_1_completed,
         "mst_2_completed": mst_2_completed,
         "both_msts_completed": both_msts_completed,
@@ -2913,7 +2973,9 @@ def follow_up_stats(
         "by_final_status": by_final,
         "by_calculated_status": by_calculated,
         "mst_1_marked": gate["mst_1_marked"],
+        "mst_1_total": gate["mst_1_total"],
         "mst_2_marked": gate["mst_2_marked"],
+        "mst_2_total": gate["mst_2_total"],
         "mst_1_completed": gate["mst_1_completed"],
         "mst_2_completed": gate["mst_2_completed"],
         "both_msts_completed": gate["both_msts_completed"],

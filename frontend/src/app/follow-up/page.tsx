@@ -55,7 +55,9 @@ type Stats = {
   by_final_status: Record<string, number>
   by_calculated_status: Record<string, number>
   mst_1_marked?: number
+  mst_1_total?: number
   mst_2_marked?: number
+  mst_2_total?: number
   mst_1_completed?: boolean
   mst_2_completed?: boolean
   both_msts_completed?: boolean
@@ -448,10 +450,10 @@ export default function FollowUpPage() {
               </div>
               <div className="flex flex-wrap gap-2">
                 <Badge variant="outline" className="text-[11px] font-mono">
-                  MST-1: {stats.mst_1_marked ?? 0}/{stats.total_students} {stats.mst_1_completed ? "Done" : "Pending"}
+                  MST-1: {stats.mst_1_marked ?? 0}/{stats.mst_1_total ?? stats.total_students} {stats.mst_1_completed ? "Done" : "Pending"}
                 </Badge>
                 <Badge variant="outline" className="text-[11px] font-mono">
-                  MST-2: {stats.mst_2_marked ?? 0}/{stats.total_students} {stats.mst_2_completed ? "Done" : "Pending"}
+                  MST-2: {stats.mst_2_marked ?? 0}/{stats.mst_2_total ?? stats.total_students} {stats.mst_2_completed ? "Done" : "Pending"}
                 </Badge>
               </div>
             </div>

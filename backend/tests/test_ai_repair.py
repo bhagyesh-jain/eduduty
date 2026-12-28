@@ -143,3 +143,38 @@ def test_rls_hmac_helpers_present_and_fail_closed(monkeypatch):
     ctx = ai_service.mint_signed_identity_context(None)
     assert set(ctx.keys()) == {"uid", "fac_id", "role", "ts", "nonce", "sig"}
     assert len(ctx["sig"]) == 64
+
+
+def test_super_admin_structured_reporting_and_pg_heuristic_compatibility(db, monkeypatch):
+    """Ensure SUPER_ADMIN can run all 5 structured ops and _heuristic_answer avoids ungranted .active columns on PG."""
+    _, ex1, _ = _seed_ai_eligibility_data(db)
+    super_admin = models.User(id=99, name="Super Admin", role="SUPER_ADMIN", email="sa@eduduty.ac.in")
+
+    for op_name in (
+        "get_eligibility_summary",
+        "get_attendance_summary",
+        "get_vt_candidates",
+        "get_duty_roster",
+        "get_vt_follow_up_status",
+    ):
+        res = ai_service.execute_structured_reporting_op(op_name, {}, db, current_user=super_admin)
+        assert res["operation"] == op_name
+
+    # Guard against queries using ungranted columns like classes.active or mst_exams.active when is_pg=True
+    monkeypatch.setenv("EDUDUTY_RLS_HMAC_SECRET", "a_very_secure_random_test_hmac_secret_value_12345")
+    executed_sqls: list[str] = []
+    orig_execute = db.execute
+
+    def _spy_execute(stmt, *args, **kwargs):
+        sql_txt = str(stmt)
+        executed_sqls.append(sql_txt)
+        if "set_config" in sql_txt:
+            return None
+        return orig_execute(stmt, *args, **kwargs)
+
+    with patch("ai_service._is_pg_session", return_value=True), patch.object(db, "execute", side_effect=_spy_execute):
+        ans = ai_service._heuristic_answer("How many students are eligible for MST-1?", db, current_user=super_admin)
+        assert ans["type"] == "answer"
+        assert f"/pdf/eligibility/{ex1.id}" in ans["content"]
+
+    assert not any("active IS TRUE" in s for s in executed_sqls)
