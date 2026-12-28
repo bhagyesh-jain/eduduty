@@ -24,10 +24,11 @@ import { useToast } from "@/components/ui/use-toast"
 import {
   Users, AlertTriangle, CheckCircle2, Clock,
   RefreshCw, FileSpreadsheet, FileText,
-  Filter, AlertCircle
+  Filter, AlertCircle, Lock, Eye
 } from "lucide-react"
 import { apiFetch, getApiErrorMessage, getCachedJson, openAuthenticatedFile } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
+import { can } from "@/lib/permissions"
 
 type FollowUpRecord = {
   id: number
@@ -53,6 +54,12 @@ type Stats = {
   missing_records: number
   by_final_status: Record<string, number>
   by_calculated_status: Record<string, number>
+  mst_1_marked?: number
+  mst_2_marked?: number
+  mst_1_completed?: boolean
+  mst_2_completed?: boolean
+  both_msts_completed?: boolean
+  gate_reason?: string
 }
 
 const FINAL_OPTIONS = ["under_review", "excused", "completed"]
@@ -126,7 +133,9 @@ export default function FollowUpPage() {
   const [newStatus, setNewStatus] = useState("excused")
   const [reason, setReason] = useState("")
   const { toast } = useToast()
-  const { session, loading: authLoading } = useAuth()
+  const { session, loading: authLoading, role } = useAuth()
+  const canOverrideVt = can(role, "vt.override")
+  const canExportReports = can(role, "reports.export")
 
   const fetchData = useCallback(async (forceRefresh = false) => {
     if (authLoading || !session) return
@@ -181,7 +190,10 @@ export default function FollowUpPage() {
         method: "POST",
         body: JSON.stringify({ class_id: classFilter !== "all" ? Number(classFilter) : null }),
       })
-      if (!res.ok) throw new Error("recalc failed")
+      if (!res.ok) {
+        const msg = await getApiErrorMessage(res, "Recalculation failed")
+        throw new Error(msg)
+      }
       const data = await res.json()
       if (data.changed > 0) {
         toast({
@@ -191,12 +203,18 @@ export default function FollowUpPage() {
       } else {
         toast({
           title: "Recalculation Complete",
-          description: `Evaluated ${data.evaluated} students. All students remain 'Under Review' because MST roll-call attendance has not been marked yet. Once roll-call attendance is marked, students absent in both MSTs will move to Compulsory Follow-up.`,
+          description: stats?.both_msts_completed
+            ? `Evaluated ${data.evaluated} students.`
+            : `Evaluated ${data.evaluated} students. Students remain gated / Under Review until both MST-1 and MST-2 attendance are marked.`,
         })
       }
-      fetchData()
-    } catch {
-      toast({ title: "Recalculation failed", variant: "destructive" })
+      fetchData(true)
+    } catch (e) {
+      toast({
+        title: "Recalculation failed",
+        description: e instanceof Error ? e.message : "Could not recalculate VT statuses.",
+        variant: "destructive",
+      })
     } finally {
       setRecalcBusy(false)
     }
@@ -251,6 +269,21 @@ export default function FollowUpPage() {
   }
 
   const handleExport = async (pdf: boolean) => {
+    if (!stats?.both_msts_completed) {
+      toast({
+        title: "VT List Locked",
+        description: stats?.gate_reason || "Complete both MST-1 and MST-2 roll-call attendance before exporting Compulsory VT lists.",
+        variant: "destructive",
+      })
+      return
+    }
+    if ((stats?.by_final_status?.compulsory ?? 0) === 0) {
+      toast({
+        title: "No compulsory students",
+        description: "0 students were absent in both MST-1 and MST-2 for the selected filter.",
+      })
+      return
+    }
     const q = classFilter !== "all" ? `?class_id=${classFilter}` : ""
     const endpoint = pdf ? `/follow-up/export-pdf${q}` : `/follow-up/export${q}`
     try {
@@ -286,18 +319,44 @@ export default function FollowUpPage() {
           </p>
         </div>
         <div className="flex gap-2 flex-wrap items-center">
-          <Button variant="outline" size="sm" onClick={recalculate} disabled={recalcBusy} className="gap-1.5">
-            <RefreshCw className={`w-3.5 h-3.5 ${recalcBusy ? "animate-spin" : ""}`} />
-            {recalcBusy ? "Recalculating…" : "Recalculate"}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => handleExport(false)} className="gap-1.5">
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            Export Excel
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => handleExport(true)} className="gap-1.5">
-            <FileText className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-            Export PDF
-          </Button>
+          {!canOverrideVt && (
+            <Badge variant="outline" className="gap-1.5 text-xs">
+              <Eye className="w-3.5 h-3.5" />
+              Read-only
+            </Badge>
+          )}
+          {canOverrideVt && (
+            <Button variant="outline" size="sm" onClick={recalculate} disabled={recalcBusy} className="gap-1.5">
+              <RefreshCw className={`w-3.5 h-3.5 ${recalcBusy ? "animate-spin" : ""}`} />
+              {recalcBusy ? "Recalculating…" : "Recalculate"}
+            </Button>
+          )}
+          {canExportReports && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleExport(false)}
+                disabled={!stats?.both_msts_completed}
+                title={!stats?.both_msts_completed ? "Unlocked once MST-1 & MST-2 attendance are complete" : "Export Compulsory VT Excel"}
+                className="gap-1.5"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                Export Excel
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleExport(true)}
+                disabled={!stats?.both_msts_completed}
+                title={!stats?.both_msts_completed ? "Unlocked once MST-1 & MST-2 attendance are complete" : "Export Compulsory VT PDF"}
+                className="gap-1.5"
+              >
+                <FileText className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                Export PDF
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -368,24 +427,58 @@ export default function FollowUpPage() {
         </div>
       </div>
 
+      {/* MST-1 + MST-2 Readiness Gate Banner */}
+      {stats && (
+        <div
+          className={`flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-2xl border p-4 text-xs ${
+            stats.both_msts_completed
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100"
+              : "border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            {stats.both_msts_completed ? (
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <Lock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-1.5">
+              <div className="font-semibold">
+                {stats.gate_reason || "Compulsory VT list is gated until both MST-1 and MST-2 attendance are complete."}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="outline" className="text-[11px] font-mono">
+                  MST-1: {stats.mst_1_marked ?? 0}/{stats.total_students} {stats.mst_1_completed ? "Done" : "Pending"}
+                </Badge>
+                <Badge variant="outline" className="text-[11px] font-mono">
+                  MST-2: {stats.mst_2_marked ?? 0}/{stats.total_students} {stats.mst_2_completed ? "Done" : "Pending"}
+                </Badge>
+              </div>
+            </div>
+          </div>
+          {canOverrideVt && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={recalculate}
+              disabled={recalcBusy}
+              className="h-8 text-xs font-semibold shrink-0 self-end sm:self-auto"
+            >
+              {recalcBusy ? "Recalculating…" : "Recalculate Now"}
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Advisory Status Banner */}
       {(stats?.missing_records ?? 0) > 0 && (
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-center gap-3">
             <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
             <span className="leading-relaxed">
-              <strong>{stats?.missing_records} students</strong> have missing or pending MST attendance data. Rule <code>absent-both-mst-v1</code> keeps them <strong>Under Review</strong> until both MST roll calls are recorded. Mark attendance in <strong>MST Roll Call</strong> to automatically flag double-absentees for compulsory remedial follow-up.
+              <strong>{stats?.missing_records} students</strong> have missing or pending MST attendance data. Rule <code>absent-both-mst-v1</code> keeps them <strong>Under Review</strong> until both MST roll calls are recorded.
             </span>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={recalculate}
-            disabled={recalcBusy}
-            className="h-8 text-xs font-semibold border-amber-400/60 hover:bg-amber-500/20 text-amber-950 dark:text-amber-100 shrink-0 self-end sm:self-auto"
-          >
-            {recalcBusy ? "Recalculating…" : "Recalculate Now"}
-          </Button>
         </div>
       )}
 
@@ -430,7 +523,13 @@ export default function FollowUpPage() {
 
         <div className="flex gap-3 flex-wrap items-center">
           <Select value={classFilter} onValueChange={(v: string | null) => { if (v) setClassFilter(v) }}>
-            <SelectTrigger className="w-44"><SelectValue placeholder="Class" /></SelectTrigger>
+            <SelectTrigger className="w-44">
+              <SelectValue placeholder="Class">
+                {classFilter === "all"
+                  ? "All classes"
+                  : (classes.find((c) => String(c.id) === classFilter)?.name ?? "Selected class")}
+              </SelectValue>
+            </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All classes</SelectItem>
               {classes.map((c) => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
@@ -470,14 +569,14 @@ export default function FollowUpPage() {
                 <th className="px-3 py-3 w-28 text-center">MST-2</th>
                 <th className="px-3 py-3 min-w-[125px] text-center">Calculated</th>
                 <th className="px-3 py-3 min-w-[125px] text-center">Final</th>
-                <th className="px-4 py-3 min-w-[100px] text-right">Action</th>
+                {canOverrideVt && <th className="px-4 py-3 min-w-[100px] text-right">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
               {isLoading ? (
-                <tr><td colSpan={8} className="h-24 text-center text-muted-foreground">Loading roster records…</td></tr>
+                <tr><td colSpan={canOverrideVt ? 8 : 7} className="h-24 text-center text-muted-foreground">Loading roster records…</td></tr>
               ) : records.length === 0 ? (
-                <tr><td colSpan={8} className="h-24 text-center text-muted-foreground">No records found. Mark MST attendance or hit Recalculate.</td></tr>
+                <tr><td colSpan={canOverrideVt ? 8 : 7} className="h-24 text-center text-muted-foreground">No records found. Mark MST attendance or hit Recalculate.</td></tr>
               ) : (
                 records.map((r) => (
                   <tr key={r.id} className={`hover:bg-muted/30 transition-colors ${r.override ? "bg-muted/40" : ""}`}>
@@ -488,11 +587,13 @@ export default function FollowUpPage() {
                     <td className="px-3 py-3 text-center whitespace-nowrap">{appearanceBadge(r.mst_2_appeared)}</td>
                     <td className="px-3 py-3 text-center whitespace-nowrap">{statusBadge(r.calculated_status, false)}</td>
                     <td className="px-3 py-3 text-center whitespace-nowrap">{statusBadge(r.final_status, r.override)}</td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
-                      <Button variant="ghost" size="sm" onClick={() => openDialog(r)} className="h-7 text-xs font-medium px-2.5">
-                        {r.override ? "Review Override" : "Review"}
-                      </Button>
-                    </td>
+                    {canOverrideVt && (
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <Button variant="ghost" size="sm" onClick={() => openDialog(r)} className="h-7 text-xs font-medium px-2.5">
+                          {r.override ? "Review Override" : "Review"}
+                        </Button>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -514,7 +615,7 @@ export default function FollowUpPage() {
             <div className="space-y-2">
               <Label>Final status</Label>
               <Select value={newStatus} onValueChange={(v: string | null) => { if (v) setNewStatus(v) }}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectTrigger><SelectValue>{pretty(newStatus)}</SelectValue></SelectTrigger>
                 <SelectContent>
                   {FINAL_OPTIONS.map((o) => (
                     <SelectItem key={o} value={o}>{pretty(o)}</SelectItem>

@@ -354,11 +354,12 @@ OVERRIDABLE_FINAL_STATUSES = ("under_review", "excused", "completed")
 
 
 def _find_mst_exam(db: Session, student, label: str):
-    """Newest exam with this label, preferring the student's class, else unscoped."""
+    """Newest active exam with this label, preferring the student's class, else unscoped."""
     exam = (
         db.query(models.MstExam)
         .filter(models.MstExam.label == label,
-                models.MstExam.class_id == student.class_id)
+                models.MstExam.class_id == student.class_id,
+                models.MstExam.active.is_(True))
         .order_by(models.MstExam.id.desc())
         .first()
     )
@@ -366,7 +367,8 @@ def _find_mst_exam(db: Session, student, label: str):
         exam = (
             db.query(models.MstExam)
             .filter(models.MstExam.label == label,
-                    models.MstExam.class_id.is_(None))
+                    models.MstExam.class_id.is_(None),
+                    models.MstExam.active.is_(True))
             .order_by(models.MstExam.id.desc())
             .first()
         )

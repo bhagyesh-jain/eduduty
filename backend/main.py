@@ -2513,6 +2513,53 @@ def list_follow_up(
     return [_follow_up_row_out(f, s, cname) for f, s, cname in rows]
 
 
+def _vt_gate_status(db: Session, class_id: int | None = None) -> dict:
+    """Compute whether both MST-1 and MST-2 roll calls are completed before unlocking VT finalization/export."""
+    q_studs = db.query(models.Student).filter(models.Student.active.is_(True))
+    if class_id:
+        q_studs = q_studs.filter(models.Student.class_id == class_id)
+    students = q_studs.all()
+    total_students = len(students)
+
+    mst1_marked = 0
+    mst2_marked = 0
+    for stu in students:
+        ex1 = crud._find_mst_exam(db, stu, "MST-1")
+        ex2 = crud._find_mst_exam(db, stu, "MST-2")
+        if crud._appeared(db, stu.id, ex1) is not None:
+            mst1_marked += 1
+        if crud._appeared(db, stu.id, ex2) is not None:
+            mst2_marked += 1
+
+    mst_1_completed = total_students > 0 and mst1_marked >= total_students
+    mst_2_completed = total_students > 0 and mst2_marked >= total_students
+    both_msts_completed = mst_1_completed and mst_2_completed
+
+    if total_students == 0:
+        gate_reason = "No active students enrolled yet."
+    elif both_msts_completed:
+        gate_reason = "Both MST-1 and MST-2 roll calls are complete. Compulsory VT roster is unlocked."
+    elif not mst_1_completed and not mst_2_completed:
+        gate_reason = (
+            f"Gated: awaiting MST-1 ({mst1_marked}/{total_students}) and "
+            f"MST-2 ({mst2_marked}/{total_students}) roll-call completion."
+        )
+    elif not mst_1_completed:
+        gate_reason = f"Gated: MST-1 roll call incomplete ({mst1_marked}/{total_students} marked)."
+    else:
+        gate_reason = f"Gated: awaiting MST-2 roll call completion ({mst2_marked}/{total_students} marked)."
+
+    return {
+        "total_students": total_students,
+        "mst_1_marked": mst1_marked,
+        "mst_2_marked": mst2_marked,
+        "mst_1_completed": mst_1_completed,
+        "mst_2_completed": mst_2_completed,
+        "both_msts_completed": both_msts_completed,
+        "gate_reason": gate_reason,
+    }
+
+
 @app.get("/follow-up/stats")
 def follow_up_stats(
     class_id: int = None,
@@ -2541,11 +2588,8 @@ def follow_up_stats(
         by_calculated[c_status] = by_calculated.get(c_status, 0) + cnt
         total += cnt
 
-    students_total = db.query(func.count(models.Student.id))\
-        .filter(models.Student.active.is_(True))
-    if class_id:
-        students_total = students_total.filter(models.Student.class_id == class_id)
-    students_total = students_total.scalar()
+    gate = _vt_gate_status(db, class_id=class_id)
+    students_total = gate["total_students"]
 
     return {
         "total_evaluated": total,
@@ -2553,6 +2597,12 @@ def follow_up_stats(
         "missing_records": max(students_total - total, 0),
         "by_final_status": by_final,
         "by_calculated_status": by_calculated,
+        "mst_1_marked": gate["mst_1_marked"],
+        "mst_2_marked": gate["mst_2_marked"],
+        "mst_1_completed": gate["mst_1_completed"],
+        "mst_2_completed": gate["mst_2_completed"],
+        "both_msts_completed": gate["both_msts_completed"],
+        "gate_reason": gate["gate_reason"],
     }
 
 
@@ -2634,6 +2684,12 @@ def export_follow_up_excel(
     user: models.User = Depends(require_permission("reports.export")),
     db: Session = Depends(get_db)
 ):
+    gate = _vt_gate_status(db, class_id=class_id)
+    if not gate["both_msts_completed"]:
+        raise HTTPException(
+            status_code=409,
+            detail=gate["gate_reason"],
+        )
     rows = _compulsory_follow_up_rows(db, class_id)
     data = [{
         "Roll Number": s.roll_number,
@@ -2668,6 +2724,12 @@ def export_follow_up_pdf(
     user: models.User = Depends(require_permission("reports.export")),
     db: Session = Depends(get_db)
 ):
+    gate = _vt_gate_status(db, class_id=class_id)
+    if not gate["both_msts_completed"]:
+        raise HTTPException(
+            status_code=409,
+            detail=gate["gate_reason"],
+        )
     import pdf_service
     rows = _compulsory_follow_up_rows(db, class_id)
     pdf_bytes = pdf_service.build_follow_up_pdf(rows)

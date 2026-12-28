@@ -729,7 +729,7 @@ async def handle_ai_message(
         if any(k in msg_lower for k in ["vt", "remedial", "follow-up", "follow up"]):
             return {
                 "type": "pdf_link",
-                "content": "/follow-up/export/pdf",
+                "content": "/follow-up/export-pdf",
                 "message": "Here is the VT / Remedial Follow-up PDF report.",
             }
 
