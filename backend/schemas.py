@@ -187,12 +187,18 @@ class RoomOut(BaseModel):
 class SeatingGenerateIn(BaseModel):
     mst_exam_id: int
     room_ids: list[int]
+    pairing_mode: str = "same_year_batch"  # "same_year_batch" | "different_year" | "single"
+    secondary_mst_exam_id: Optional[int] = None
+    benches_per_room: Optional[int] = None
+    columns: Optional[int] = None
 
 class SeatStudentOut(BaseModel):
     id: int
     roll_number: str
     name: str
     batch_number: Optional[int] = None
+    class_name: Optional[str] = None
+    year: Optional[int] = None
 
 class SeatOut(BaseModel):
     id: int

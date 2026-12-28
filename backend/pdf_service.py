@@ -94,16 +94,32 @@ def build_seating_pdf(mst_exam_id: int, room_id: int, db: Session) -> bytes:
         raise ValueError("Exam or room not found.")
 
     seats = db.query(models.Seat).filter_by(mst_exam_id=mst_exam_id, room_id=room_id).all()
-    duty = db.query(models.InvigilationDuty).filter_by(mst_exam_id=mst_exam_id, room_id=room_id).first()
-    invigilator = "Not Assigned"
-    if duty and duty.faculty_id:
+    seats = sorted(
+        seats,
+        key=lambda x: int(x.seat_number) if str(x.seat_number).isdigit() else 9999,
+    )
+    duties = (
+        db.query(models.InvigilationDuty)
+        .filter(
+            models.InvigilationDuty.mst_exam_id == mst_exam_id,
+            models.InvigilationDuty.room_id == room_id,
+            models.InvigilationDuty.faculty_id.isnot(None),
+        )
+        .all()
+    )
+    invig_names = []
+    for duty in duties:
         fac = db.query(models.Faculty).filter_by(id=duty.faculty_id).first()
-        if fac:
-            invigilator = fac.name
+        if fac and fac.name not in invig_names:
+            invig_names.append(fac.name)
+    invigilator = ", ".join(invig_names) if invig_names else "Not Assigned"
+
+    classes_map = {c.id: c.name for c in db.query(models.Class).all()}
+    total_seated = sum((1 if s.left_student else 0) + (1 if s.right_student else 0) for s in seats)
 
     pdf = _get_academic_pdf_class()(
-        title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
-        subtitle_text=f"MST Examination Seating Chart & Attendance Sheet — Room {room.room_number}",
+        title_text="ACROPOLIS INSTITUTE OF TECHNOLOGY & RESEARCH, INDORE",
+        subtitle_text=f"Department of Computer Science & Information Technology | Seating Chart - Room {room.room_number}",
         orientation='P'
     )
     pdf.add_page()
@@ -111,7 +127,7 @@ def build_seating_pdf(mst_exam_id: int, room_id: int, db: Session) -> bytes:
     # Exam Info Banner
     pdf.set_fill_color(248, 250, 252)
     pdf.set_draw_color(203, 213, 225)
-    pdf.rect(10, pdf.get_y(), pdf.w - 20, 16, style='FD')
+    pdf.rect(10, pdf.get_y(), pdf.w - 20, 20, style='FD')
 
     pdf.set_font('Helvetica', 'B', 9)
     pdf.set_text_color(15, 23, 42)
@@ -120,52 +136,55 @@ def build_seating_pdf(mst_exam_id: int, room_id: int, db: Session) -> bytes:
 
     curr_y = pdf.get_y() + 2
     pdf.set_xy(14, curr_y)
-    pdf.cell(85, 5, f"Exam: {_safe_str(exam.label)} ({exam_date})")
-    pdf.cell(85, 5, f"Room: Room {_safe_str(room.room_number)} (Capacity: {_safe_str(room.capacity)})")
+    pdf.cell(90, 5, f"Exam: {_safe_str(exam.label)} ({exam_date})")
+    pdf.cell(90, 5, f"Room: Room {_safe_str(room.room_number)} (Desks: {len(seats)} | Seated: {total_seated})")
 
     pdf.set_xy(14, curr_y + 6)
-    pdf.cell(85, 5, f"Time: {slot_info}")
-    pdf.cell(85, 5, f"Invigilator: {_safe_str(invigilator)}")
+    pdf.cell(90, 5, f"Time: {slot_info}")
+    pdf.cell(90, 5, f"Invigilators: {_safe_str(invigilator)}")
 
-    pdf.set_y(curr_y + 16)
+    pdf.set_y(curr_y + 20)
 
     # Table of Benches
-    col_widths = (16, 50, 25, 50, 25, 24)
+    col_widths = (14, 52, 24, 52, 24, 24)
 
     pdf.set_font('Helvetica', 'B', 8)
     pdf.set_text_color(30, 41, 59)
 
-    with pdf.table(col_widths=col_widths, text_align="CENTER", line_height=6) as table:
+    with pdf.table(col_widths=col_widths, text_align="CENTER", line_height=5.5) as table:
         header = table.row()
-        header.cell("Bench")
-        header.cell("Left Student (L)")
+        header.cell("Desk")
+        header.cell("Left Seat (B1 / Class)")
         header.cell("Left Sig")
-        header.cell("Right Student (R)")
+        header.cell("Right Seat (B2 / Class)")
         header.cell("Right Sig")
         header.cell("Remarks")
 
-        pdf.set_font('Helvetica', '', 8)
+        pdf.set_font('Helvetica', '', 7.5)
         for s in seats:
             left_s = db.query(models.Student).filter_by(id=s.left_student).first() if s.left_student else None
             right_s = db.query(models.Student).filter_by(id=s.right_student).first() if s.right_student else None
 
-            l_text = f"{_safe_str(left_s.roll_number)}\n{_safe_str(left_s.name)}" if left_s else "-"
-            r_text = f"{_safe_str(right_s.roll_number)}\n{_safe_str(right_s.name)}" if right_s else "-"
+            l_cls = f" [{_safe_str(classes_map.get(left_s.class_id))}]" if (left_s and left_s.class_id in classes_map) else ""
+            r_cls = f" [{_safe_str(classes_map.get(right_s.class_id))}]" if (right_s and right_s.class_id in classes_map) else ""
+
+            l_text = f"{_safe_str(left_s.roll_number)}{l_cls}\n{_safe_str(left_s.name)}" if left_s else "-"
+            r_text = f"{_safe_str(right_s.roll_number)}{r_cls}\n{_safe_str(right_s.name)}" if right_s else "-"
 
             row = table.row()
             row.cell(_safe_str(s.seat_number))
             row.cell(l_text)
-            row.cell("")  # Signature box
+            row.cell("")
             row.cell(r_text)
-            row.cell("")  # Signature box
+            row.cell("")
             row.cell("")
 
     # Invigilator sign-off
     pdf.ln(6)
-    pdf.set_font('Helvetica', '', 9)
+    pdf.set_font('Helvetica', '', 8.5)
     pdf.set_text_color(51, 65, 85)
     pdf.cell(95, 6, "Total Present: ________   Total Absent: ________")
-    pdf.cell(95, 6, "Invigilator Signature: _______________________", align='R')
+    pdf.cell(95, 6, "Invigilator 1 Sign: ______________  Invigilator 2 Sign: ______________", align='R')
 
     return bytes(pdf.output())
 
@@ -182,8 +201,8 @@ def build_student_pdf(roll_number: str, db: Session) -> bytes:
     attempt_rows = db.query(models.MstAttempt).filter_by(student_id=student.id).all()
 
     pdf = _get_academic_pdf_class()(
-        title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
-        subtitle_text=f"Student Academic & Examination Dossier — {_safe_str(student.roll_number)}",
+        title_text="ACROPOLIS INSTITUTE OF TECHNOLOGY & RESEARCH, INDORE",
+        subtitle_text=f"Department of Computer Science & Information Technology | Student Dossier - {_safe_str(student.roll_number)}",
         orientation='P'
     )
     pdf.add_page()
@@ -390,8 +409,8 @@ def build_eligibility_pdf(
 # ── Direct fpdf2 VT Compulsory List PDF ────────────────────────────────────────
 def build_follow_up_pdf(rows) -> bytes:
     pdf = _get_academic_pdf_class()(
-        title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
-        subtitle_text="VT Remedial Examination — Compulsory Candidates List",
+        title_text="ACROPOLIS INSTITUTE OF TECHNOLOGY & RESEARCH, INDORE",
+        subtitle_text="Department of Computer Science & Information Technology | VT Remedial Compulsory Candidates",
         orientation='L'
     )
     pdf.add_page()
@@ -445,8 +464,8 @@ def build_duties_pdf(mst_exam_id: int, db: Session) -> bytes:
         subtitle += f" · {exam.time_slot}"
 
     pdf = _get_academic_pdf_class()(
-        title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
-        subtitle_text=subtitle,
+        title_text="ACROPOLIS INSTITUTE OF TECHNOLOGY & RESEARCH, INDORE",
+        subtitle_text=f"Department of Computer Science & Information Technology | {subtitle}",
         orientation='P',
     )
     pdf.add_page()

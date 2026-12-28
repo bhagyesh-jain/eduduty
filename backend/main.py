@@ -1545,14 +1545,17 @@ def is_student_seated_or_markable(elig, seat_min_pct: float = 45.0) -> tuple[boo
     return False, f"Not eligible ({pct:.2f}% < {seat_min_pct:.2f}%)"
 
 
-def _seat_student_out(s, el=None):
+def _seat_student_out(s, el=None, cls_map=None):
     if not s:
         return None
+    cls_obj = cls_map.get(s.class_id) if cls_map else None
     return {
         "id": s.id,
         "roll_number": s.roll_number,
         "name": s.name,
         "batch_number": s.batch_number,
+        "class_name": cls_obj.name if cls_obj else None,
+        "year": cls_obj.year if cls_obj else None,
         "is_borderline": (el.status == "Borderline") if el else False,
         "eligibility_status": el.status if el else None,
         "override": el.override if el else False,
@@ -1653,71 +1656,70 @@ def create_room(
     return room
 
 
-@app.post("/mst/seating/generate")
-def generate_seating(
-    req: schemas.SeatingGenerateIn,
-    user: models.User = Depends(require_permission("seating.generate")),
-    db: Session = Depends(get_db)
-):
-    exam = db.query(models.MstExam).filter_by(id=req.mst_exam_id).first()
+def _collect_eligible_students_for_exam(
+    db: Session,
+    target_exam: models.MstExam,
+    seat_min_pct: float,
+    carry_over_if_empty: bool = True,
+) -> tuple[list[models.Student], list[dict]]:
+    """Collect active seated-eligible students and exclusion reasons for a given exam."""
+    q_studs = db.query(models.Student).filter_by(active=True)
+    if target_exam.class_id:
+        q_studs = q_studs.filter_by(class_id=target_exam.class_id)
+    all_students = q_studs.all()
+    student_ids = {s.id for s in all_students}
 
-    if not exam:
-        raise HTTPException(status_code=404, detail="Exam not found")
+    elig_query = db.query(models.MstEligibility).filter_by(mst_exam_id=target_exam.id)
+    if student_ids:
+        elig_query = elig_query.filter(models.MstEligibility.student_id.in_(student_ids))
+    elig_count = elig_query.count()
 
-    # Check eligibility records; auto-compute from attendance records or carry over if missing
-    elig_count = db.query(models.MstEligibility).filter_by(mst_exam_id=exam.id).count()
-    if elig_count == 0:
-        q_studs = db.query(models.Student).filter_by(active=True)
-        if exam.class_id:
-            q_studs = q_studs.filter_by(class_id=exam.class_id)
-        for s in q_studs.all():
-            crud.compute_eligibility_for_student(db, s.id, exam.id)
-        elig_count = db.query(models.MstEligibility).filter_by(mst_exam_id=exam.id).count()
-
-        if elig_count == 0:
-            any_elig = db.query(models.MstEligibility).all()
-            if any_elig:
+    if elig_count == 0 and student_ids:
+        for s in all_students:
+            crud.compute_eligibility_for_student(db, s.id, target_exam.id)
+        elig_count = (
+            db.query(models.MstEligibility)
+            .filter(
+                models.MstEligibility.mst_exam_id == target_exam.id,
+                models.MstEligibility.student_id.in_(student_ids),
+            )
+            .count()
+        )
+        if elig_count == 0 and carry_over_if_empty:
+            prior_elig = (
+                db.query(models.MstEligibility)
+                .filter(models.MstEligibility.student_id.in_(student_ids))
+                .all()
+            )
+            if prior_elig:
                 seen = set()
-                for el in any_elig:
+                for el in prior_elig:
                     if el.student_id not in seen:
                         seen.add(el.student_id)
                         db.add(models.MstEligibility(
                             student_id=el.student_id,
-                            mst_exam_id=exam.id,
+                            mst_exam_id=target_exam.id,
                             overall_pct=el.overall_pct,
                             lowest_subject_pct=el.lowest_subject_pct,
                             status=el.status,
                             override=False,
-                            override_reason=None
+                            override_reason=None,
                         ))
                 db.commit()
-                elig_count = db.query(models.MstEligibility).filter_by(mst_exam_id=exam.id).count()
+                elig_count = len(seen)
 
     if elig_count == 0:
         raise HTTPException(
             status_code=409,
-            detail="No eligibility records found for this exam. Upload attendance and compute eligibility first."
+            detail="No eligibility records found for this exam. Upload attendance and compute eligibility first.",
         )
-
-    # clear any previous chart for this exam
-    db.query(models.Seat).filter_by(mst_exam_id=exam.id).delete()
-    db.commit()
-
-    q = db.query(models.Student).filter_by(active=True)
-    if exam.class_id:
-        q = q.filter_by(class_id=exam.class_id)
-    all_students = q.all()
-
-    # Filter students by eligibility (read seat_min_pct from system_rules, default 45.0)
-    rule = db.query(models.SystemRule).filter_by(key="seat_min_pct").first()
-    seat_min_pct = float(rule.value) if rule and rule.value else 45.0
 
     elig_records = {
         e.student_id: e
-        for e in db.query(models.MstEligibility).filter_by(mst_exam_id=exam.id).all()
+        for e in db.query(models.MstEligibility).filter_by(mst_exam_id=target_exam.id).all()
     }
-    eligible_students = []
-    excluded = []
+    eligible_students: list[models.Student] = []
+    excluded: list[dict] = []
     for s in all_students:
         el = elig_records.get(s.id)
         seated, reason = is_student_seated_or_markable(el, seat_min_pct)
@@ -1726,33 +1728,147 @@ def generate_seating(
         else:
             excluded.append({"roll_number": s.roll_number, "reason": reason})
 
-    import re
-    def natural_sort_key(s):
-        return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s.roll_number or "")]
+    return eligible_students, excluded
 
-    b1 = sorted([s for s in eligible_students if s.batch_number == 1], key=natural_sort_key)
-    b2 = sorted([s for s in eligible_students if s.batch_number == 2], key=natural_sort_key)
-    others = sorted([s for s in eligible_students if s.batch_number not in (1, 2)], key=natural_sort_key)
-    pairs = [(l, r) for l, r in _zip_longest(b1, b2)]
-    pairs += [(s, None) for s in others]
 
-    rooms = db.query(models.Room).filter(models.Room.id.in_(req.room_ids)).order_by(models.Room.room_number).all()
+def _natural_roll_key(s: models.Student):
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", s.roll_number or "")]
+
+
+@app.post("/mst/seating/generate")
+def generate_seating(
+    req: schemas.SeatingGenerateIn,
+    user: models.User = Depends(require_permission("seating.generate")),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(models.MstExam).filter_by(id=req.mst_exam_id).first()
+    if not exam or not getattr(exam, "active", True):
+        raise HTTPException(status_code=404, detail="Exam not found")
+
+    pairing_mode = (req.pairing_mode or "same_year_batch").strip().lower()
+    if pairing_mode not in ("same_year_batch", "different_year", "single"):
+        raise HTTPException(
+            status_code=400,
+            detail="pairing_mode must be 'same_year_batch', 'different_year', or 'single'.",
+        )
+
+    if req.benches_per_room is not None and (req.benches_per_room < 1 or req.benches_per_room > 120):
+        raise HTTPException(
+            status_code=422,
+            detail="benches_per_room must be between 1 and 120.",
+        )
+
+    rule = db.query(models.SystemRule).filter_by(key="seat_min_pct").first()
+    seat_min_pct = float(rule.value) if rule and rule.value else 45.0
+
+    primary_eligible, excluded = _collect_eligible_students_for_exam(db, exam, seat_min_pct)
+
+    pairs: list[tuple[Optional[models.Student], Optional[models.Student]]] = []
+    if pairing_mode == "single":
+        sorted_elig = sorted(primary_eligible, key=_natural_roll_key)
+        pairs = [(s, None) for s in sorted_elig]
+
+    elif pairing_mode == "different_year":
+        secondary_exam = None
+        if req.secondary_mst_exam_id is not None:
+            if req.secondary_mst_exam_id == exam.id:
+                raise HTTPException(status_code=400, detail="Secondary exam must differ from the primary exam.")
+            secondary_exam = db.query(models.MstExam).filter_by(id=req.secondary_mst_exam_id).first()
+            if not secondary_exam or not getattr(secondary_exam, "active", True):
+                raise HTTPException(status_code=404, detail="Secondary exam not found.")
+        else:
+            primary_cls = db.query(models.Class).filter_by(id=exam.class_id).first() if exam.class_id else None
+            primary_yr = primary_cls.year if primary_cls else None
+            cand_exams = (
+                db.query(models.MstExam)
+                .filter(models.MstExam.id != exam.id, models.MstExam.active.is_(True))
+                .order_by(models.MstExam.id.asc())
+                .all()
+            )
+            cls_lookup = {c.id: c for c in db.query(models.Class).all()}
+            # Prefer matching MST label from a different academic year
+            for ce in cand_exams:
+                c_obj = cls_lookup.get(ce.class_id)
+                if ce.label == exam.label and c_obj and primary_yr and c_obj.year != primary_yr:
+                    secondary_exam = ce
+                    break
+            if not secondary_exam:
+                for ce in cand_exams:
+                    c_obj = cls_lookup.get(ce.class_id)
+                    if c_obj and primary_yr and c_obj.year != primary_yr:
+                        secondary_exam = ce
+                        break
+
+        secondary_eligible: list[models.Student] = []
+        if secondary_exam:
+            try:
+                sec_elig, sec_excl = _collect_eligible_students_for_exam(db, secondary_exam, seat_min_pct)
+                prim_ids = {s.id for s in primary_eligible}
+                secondary_eligible = [s for s in sec_elig if s.id not in prim_ids]
+                excluded.extend(sec_excl)
+            except HTTPException as exc:
+                if req.secondary_mst_exam_id is not None:
+                    raise exc
+
+        if not secondary_eligible:
+            raise HTTPException(
+                status_code=409,
+                detail="Different-year pairing requires another active exam/class from another year with eligible students.",
+            )
+
+        prim_sorted = sorted(primary_eligible, key=_natural_roll_key)
+        sec_sorted = sorted(secondary_eligible, key=_natural_roll_key)
+        pairs = [(l, r) for l, r in _zip_longest(prim_sorted, sec_sorted)]
+
+    else:
+        b1 = sorted([s for s in primary_eligible if str(s.batch_number).strip().upper() in ("1", "B1")], key=_natural_roll_key)
+        b2 = sorted([s for s in primary_eligible if str(s.batch_number).strip().upper() in ("2", "B2")], key=_natural_roll_key)
+        others = sorted(
+            [s for s in primary_eligible if str(s.batch_number).strip().upper() not in ("1", "B1", "2", "B2")],
+            key=_natural_roll_key,
+        )
+        if not b1 and not b2 and others:
+            half = (len(others) + 1) // 2
+            pairs = [(l, r) for l, r in _zip_longest(others[:half], others[half:])]
+        else:
+            pairs = [(l, r) for l, r in _zip_longest(b1, b2)]
+            pairs += [(s, None) for s in others]
+
+    if not pairs:
+        raise HTTPException(
+            status_code=409,
+            detail="No eligible or borderline students available to seat for this exam. Check attendance or override thresholds.",
+        )
+
+    rooms = (
+        db.query(models.Room)
+        .filter(models.Room.id.in_(req.room_ids), models.Room.active.is_(True))
+        .order_by(models.Room.room_number)
+        .all()
+    )
     if not rooms:
-        raise HTTPException(status_code=400, detail="No valid rooms selected")
+        raise HTTPException(status_code=400, detail="No valid active rooms selected")
+
+    # Clear previous chart only once we have verified students and rooms
+    db.query(models.Seat).filter_by(mst_exam_id=exam.id).delete()
+    db.commit()
 
     created, seated, unseated = 0, 0, []
     it = iter(pairs)
     for room in rooms:
-        cap = room.capacity or 30
-        for n in range(1, cap + 1):
+        benches_cap = req.benches_per_room if req.benches_per_room is not None else (room.capacity or 36)
+        for n in range(1, benches_cap + 1):
             try:
                 left, right = next(it)
             except StopIteration:
                 break
-            db.add(models.Seat(room_id=room.id, mst_exam_id=exam.id,
-                               seat_number=str(n),
-                               left_student=left.id if left else None,
-                               right_student=right.id if right else None))
+            db.add(models.Seat(
+                room_id=room.id,
+                mst_exam_id=exam.id,
+                seat_number=str(n),
+                left_student=left.id if left else None,
+                right_student=right.id if right else None,
+            ))
             created += 1
             seated += (1 if left else 0) + (1 if right else 0)
     for left, right in it:
@@ -1765,6 +1881,8 @@ def generate_seating(
         "students_seated": seated,
         "unseated": unseated,
         "excluded": excluded,
+        "pairing_mode": pairing_mode,
+        "benches_per_room": req.benches_per_room,
     }
 
 
@@ -1778,6 +1896,7 @@ def get_seating(
     if not seats:
         return []
     rooms = {r.id: r for r in db.query(models.Room).all()}
+    classes_map = {c.id: c for c in db.query(models.Class).all()}
     want_ids = {s.left_student for s in seats} | {s.right_student for s in seats}
     want_ids.discard(None)
     students = (
@@ -1785,14 +1904,15 @@ def get_seating(
          db.query(models.Student).filter(models.Student.id.in_(want_ids)).all()}
         if want_ids else {}
     )
-    elig_records = {
-        e.student_id: e
-        for e in db.query(models.MstEligibility).filter_by(mst_exam_id=mst_exam_id).all()
-    }
-    attempts = {
-        a.student_id: a.status
-        for a in db.query(models.MstAttempt).filter_by(mst_exam_id=mst_exam_id).all()
-    }
+    elig_records = {}
+    attempts = {}
+    if want_ids:
+        for e in db.query(models.MstEligibility).filter(models.MstEligibility.student_id.in_(want_ids)).all():
+            if e.mst_exam_id == mst_exam_id or e.student_id not in elig_records:
+                elig_records[e.student_id] = e
+        for a in db.query(models.MstAttempt).filter(models.MstAttempt.student_id.in_(want_ids)).all():
+            if a.mst_exam_id == mst_exam_id or a.student_id not in attempts:
+                attempts[a.student_id] = a.status
     by_room: dict[int, list] = {}
     for s in seats:
         by_room.setdefault(s.room_id, []).append(s)
@@ -1813,8 +1933,8 @@ def get_seating(
                     "seat_number": s.seat_number,
                     "room_id": s.room_id,
                     "room_number": room.room_number if room else str(room_id),
-                    "left": _seat_student_out(students.get(s.left_student), elig_records.get(s.left_student)),
-                    "right": _seat_student_out(students.get(s.right_student), elig_records.get(s.right_student)),
+                    "left": _seat_student_out(students.get(s.left_student), elig_records.get(s.left_student), classes_map),
+                    "right": _seat_student_out(students.get(s.right_student), elig_records.get(s.right_student), classes_map),
                     "left_status": attempts.get(s.left_student),
                     "right_status": attempts.get(s.right_student),
                 }

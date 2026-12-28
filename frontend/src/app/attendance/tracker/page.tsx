@@ -355,6 +355,7 @@ export default function SeatingTrackerPage() {
   // Filtering & UI state
   const [activeRoomTab, setActiveRoomTab] = useState<string>("all")
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid")
+  const [hallColumns, setHallColumns] = useState<2 | 4>(4)
   const [searchQuery, setSearchQuery] = useState("")
   const [statusFilter, setStatusFilter] = useState<"all" | "present" | "absent" | "unmarked">("all")
   const [facultyFilter, setFacultyFilter] = useState("all")
@@ -364,6 +365,9 @@ export default function SeatingTrackerPage() {
   // Seating Generator Dialog state
   const [showGenerateModal, setShowGenerateModal] = useState(false)
   const [selectedRoomIds, setSelectedRoomIds] = useState<number[]>([])
+  const [pairingMode, setPairingMode] = useState<"same_year_batch" | "different_year" | "single">("same_year_batch")
+  const [secondaryExamId, setSecondaryExamId] = useState<number | null>(null)
+  const [layoutPreset, setLayoutPreset] = useState<"auto" | "72_paired" | "36_single" | "37_single" | "38_single" | "39_single">("72_paired")
 
   // Setup modal state
   const [showSetupModal, setShowSetupModal] = useState(false)
@@ -592,11 +596,22 @@ export default function SeatingTrackerPage() {
     }
   }, [displayedRooms, marks, searchQuery])
 
+  const presetBenchesPerRoom = useMemo(() => {
+    if (layoutPreset === "72_paired" || layoutPreset === "36_single") return 36
+    if (layoutPreset === "37_single") return 37
+    if (layoutPreset === "38_single") return 38
+    if (layoutPreset === "39_single") return 39
+    return null
+  }, [layoutPreset])
+
   const selectedRoomsCapacity = useMemo(() => {
-    return rooms
-      .filter((r) => selectedRoomIds.includes(r.id))
-      .reduce((acc, r) => acc + (r.capacity || 60), 0)
-  }, [rooms, selectedRoomIds])
+    const selected = rooms.filter((r) => selectedRoomIds.includes(r.id))
+    if (presetBenchesPerRoom !== null) {
+      const multiplier = pairingMode === "single" ? 1 : 2
+      return selected.length * presetBenchesPerRoom * multiplier
+    }
+    return selected.reduce((acc, r) => acc + (r.capacity || 72), 0)
+  }, [rooms, selectedRoomIds, presetBenchesPerRoom, pairingMode])
 
   // Set attendance mark explicitly or toggle
   async function setStudentMark(student: HallSeatStudent, target: SeatMark) {
@@ -644,21 +659,50 @@ export default function SeatingTrackerPage() {
       })
       return
     }
+    if (pairingMode === "different_year" && secondaryExamId == null) {
+      toast({
+        title: "Select secondary exam",
+        description: "Choose a second exam from another year/class for mixed-year pairing.",
+        variant: "destructive",
+      })
+      return
+    }
 
     setBusy(true)
     try {
-      const res = await api<{ seats_created: number; students_seated: number }>(
-        "/mst/seating/generate",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mst_exam_id: examId, room_ids: selectedRoomIds }),
-        }
-      )
+      const effectiveMode =
+        layoutPreset.endsWith("_single") ? "single" : pairingMode
+      const res = await api<{
+        seats_created: number
+        students_seated: number
+        unseated?: string[]
+        pairing_mode?: string
+      }>("/mst/seating/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mst_exam_id: examId,
+          room_ids: selectedRoomIds,
+          pairing_mode: effectiveMode,
+          secondary_mst_exam_id:
+            effectiveMode === "different_year" ? secondaryExamId : null,
+          benches_per_room: presetBenchesPerRoom,
+          columns: hallColumns,
+        }),
+      })
+
+      if (!res || res.students_seated === 0) {
+        toast({
+          title: "0 students seated",
+          description: "No eligible or borderline students matched this exam setup.",
+          variant: "destructive",
+        })
+        return
+      }
 
       toast({
         title: "Seating plan generated",
-        description: `Allocated ${res.seats_created} desks (${res.students_seated} students seated with B1/B2 interleaving).`,
+        description: `Allocated ${res.seats_created} desks (${res.students_seated} students seated · mode: ${effectiveMode.replace(/_/g, " ")}).`,
       })
       setShowGenerateModal(false)
       await loadAll(examId)
@@ -1238,6 +1282,35 @@ export default function SeatingTrackerPage() {
 
                       {/* Search & Status Filter */}
                       <div className="flex flex-wrap items-center gap-2">
+                        {/* Hall grid column density (9x4 = 4 cols vs 2 cols) */}
+                        {viewMode === "grid" && (
+                          <div className="inline-flex items-center rounded-md border border-border bg-background/60 p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setHallColumns(4)}
+                              className={cn(
+                                "px-2 py-1 rounded font-medium transition-colors",
+                                hallColumns === 4
+                                  ? "bg-primary text-primary-foreground"
+                                  : "text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              4 Cols (9x4)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setHallColumns(2)}
+                              className={cn(
+                                "px-2 py-1 rounded font-medium transition-colors",
+                                hallColumns === 2
+                                  ? "bg-primary text-primary-foreground"
+                                  : "text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              2 Cols
+                            </button>
+                          </div>
+                        )}
                         <div className="relative flex-1 sm:flex-initial">
                           <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
                           <Input
@@ -1662,6 +1735,7 @@ export default function SeatingTrackerPage() {
                                 statusFilter={statusFilter}
                                 selectedKey={selectedKey}
                                 onSelectSeat={setSelectedSeat}
+                                columnsPerRow={hallColumns}
                               />
                             ) : (
                               <div className="grid gap-4 md:grid-cols-2">
@@ -2038,7 +2112,7 @@ export default function SeatingTrackerPage() {
             <div className="rounded-lg border border-border bg-muted/35 p-3 space-y-1">
               <p className="text-[11px] text-muted-foreground">Selected examination</p>
               <div className="text-sm font-semibold text-foreground flex items-center gap-2">
-                <span>{exam?.label || "No exam selected"}</span>
+                <span>{exam?.display_name || exam?.label || "No exam selected"}</span>
                 {exam?.time_slot && (
                   <Badge variant="outline" className="text-[11px] font-mono tabular-nums">
                     {exam.time_slot}
@@ -2046,6 +2120,108 @@ export default function SeatingTrackerPage() {
                 )}
               </div>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Pairing mode</Label>
+                <Select
+                  value={pairingMode}
+                  onValueChange={(v) => {
+                    const next = v as "same_year_batch" | "different_year" | "single"
+                    setPairingMode(next)
+                    if (next === "single" && !layoutPreset.endsWith("_single")) {
+                      setLayoutPreset("36_single")
+                    } else if (next !== "single" && layoutPreset.endsWith("_single")) {
+                      setLayoutPreset("72_paired")
+                    }
+                  }}
+                >
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="Select pairing mode">
+                      {pairingMode === "different_year"
+                        ? "Different-Year Mixed"
+                        : pairingMode === "single"
+                        ? "Single (1 per bench)"
+                        : "Same-Year Batch (B1/B2)"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="same_year_batch" className="text-xs">Same-Year Batch (B1/B2)</SelectItem>
+                    <SelectItem value="different_year" className="text-xs">Different-Year Mixed</SelectItem>
+                    <SelectItem value="single" className="text-xs">Single (1 per bench)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Hall layout</Label>
+                <Select
+                  value={layoutPreset}
+                  onValueChange={(v) => {
+                    const next = v as typeof layoutPreset
+                    setLayoutPreset(next)
+                    if (next.endsWith("_single")) {
+                      setPairingMode("single")
+                    } else if (pairingMode === "single") {
+                      setPairingMode("same_year_batch")
+                    }
+                  }}
+                >
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="Hall layout">
+                      {layoutPreset === "72_paired"
+                        ? "72 seats (9x4x2 paired)"
+                        : layoutPreset === "36_single"
+                        ? "36 seats (9x4 single)"
+                        : layoutPreset === "37_single"
+                        ? "37 seats (Single)"
+                        : layoutPreset === "38_single"
+                        ? "38 seats (Single)"
+                        : layoutPreset === "39_single"
+                        ? "39 seats (Single)"
+                        : "Room capacity (Auto)"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="72_paired" className="text-xs">72 seats (9x4x2 paired)</SelectItem>
+                    <SelectItem value="36_single" className="text-xs">36 seats (9x4 single)</SelectItem>
+                    <SelectItem value="37_single" className="text-xs">37 seats (Single)</SelectItem>
+                    <SelectItem value="38_single" className="text-xs">38 seats (Single)</SelectItem>
+                    <SelectItem value="39_single" className="text-xs">39 seats (Single)</SelectItem>
+                    <SelectItem value="auto" className="text-xs">Room capacity (Auto)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {pairingMode === "different_year" && (
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Second exam / year to pair on right seat</Label>
+                <Select
+                  value={secondaryExamId != null ? String(secondaryExamId) : ""}
+                  onValueChange={(v) => setSecondaryExamId(v ? Number(v) : null)}
+                >
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="Select secondary exam">
+                      {secondaryExamId != null
+                        ? (exams.find((e) => e.id === secondaryExamId)?.display_name ||
+                           exams.find((e) => e.id === secondaryExamId)?.label ||
+                           "Selected exam")
+                        : "Select secondary exam"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {exams
+                      .filter((e) => e.id !== examId)
+                      .map((e) => (
+                        <SelectItem key={e.id} value={String(e.id)} className="text-xs">
+                          {e.display_name || e.label}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
 
             <div className="space-y-2">
               <div className="flex items-center justify-between">
