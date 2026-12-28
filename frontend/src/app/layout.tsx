@@ -3,8 +3,7 @@ import { Inter, Plus_Jakarta_Sans } from "next/font/google";
 import localFont from "next/font/local";
 import "./globals.css";
 import { cn } from "@/lib/utils";
-import { Sidebar } from "@/components/Sidebar";
-import { MobileNav } from "@/components/MobileNav";
+import { AppShell } from "@/components/AppShell";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/toast";
 import { AuthProvider } from "@/lib/auth/context";
@@ -23,8 +22,8 @@ const geistMono = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "MST Operations Portal",
-  description: "Manage midterm attendance eligibility, seating, and invigilation duty",
+  title: "EduDuty — MST Operations Portal",
+  description: "EduDuty — Manage midterm attendance eligibility, seating, and invigilation duty",
 };
 
 export default function RootLayout({
@@ -38,7 +37,7 @@ export default function RootLayout({
       className={cn("font-sans", inter.variable, plusJakarta.variable, geistMono.variable)}
       suppressHydrationWarning
     >
-      <body className="min-h-screen bg-background text-foreground flex flex-col md:flex-row antialiased">
+      <body className="min-h-screen bg-background text-foreground antialiased">
         <ThemeProvider
           attribute="class"
           defaultTheme="system"
@@ -46,11 +45,7 @@ export default function RootLayout({
           disableTransitionOnChange
         >
           <AuthProvider>
-            <MobileNav />
-            <Sidebar className="w-64 flex-shrink-0 hidden md:flex" />
-            <main className="flex-1 min-w-0 p-4 sm:p-6 md:p-8">
-              {children}
-            </main>
+            <AppShell>{children}</AppShell>
             <Toaster />
           </AuthProvider>
         </ThemeProvider>

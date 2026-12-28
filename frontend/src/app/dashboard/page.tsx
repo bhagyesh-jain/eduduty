@@ -14,6 +14,7 @@ import {
 } from "lucide-react"
 import { apiFetch, getApiErrorMessage, getCachedJson } from "@/lib/api"
 import { useAuth } from "@/lib/auth/context"
+import { can, canAny } from "@/lib/permissions"
 import { cn } from "@/lib/utils"
 import {
   AnimatedNumber,
@@ -43,11 +44,15 @@ type Stats = {
   eligible: number
   eligible_pct: number
   borderline: number
+  borderline_pct?: number
   ineligible: number
+  ineligible_pct?: number
+  unassessed_count?: number
+  unassessed_pct?: number
   overrides: number
   per_class: ClassRow[]
   timetable: { versions: number; periods: number; classes: string[] }
-  active_duty: { total: number; assigned: number; unfilled: number }
+  active_duty: { total: number; assigned: number; unfilled: number; coverage_pct?: number }
   recent_activity: ActivityItem[]
 }
 
@@ -352,17 +357,35 @@ export default function Dashboard() {
     }
   }, [authLoading, session, role, facultyId, loadStats])
 
+  const canImportAttendance = can(role, "attendance.import")
+  const canMarkAttendance = can(role, "attendance.mark")
+  const canManageDuties = canAny(role, ["duty.generate", "duty.assign"])
+  const canReadEligibility = can(role, "eligibility.read")
+  const canReadVt = can(role, "vt.read")
+  const canAccessSettings = canAny(role, ["faculty.manage", "seating.manage", "exam.create", "system.manage"])
+
   const totalStudents = stats?.total_students ?? 0
-  const eligibleShare = totalStudents > 0 ? Math.round(((stats?.eligible ?? 0) / totalStudents) * 100) : 0
-  const borderlineShare = totalStudents > 0 ? Math.round(((stats?.borderline ?? 0) / totalStudents) * 100) : 0
-  const ineligibleShare = totalStudents > 0 ? Math.round(((stats?.ineligible ?? 0) / totalStudents) * 100) : 0
+  const eligibleShare =
+    stats?.eligible_pct ??
+    (totalStudents > 0 ? Math.round(((stats?.eligible ?? 0) / totalStudents) * 1000) / 10 : 0)
+  const borderlineShare =
+    stats?.borderline_pct ??
+    (totalStudents > 0 ? Math.round(((stats?.borderline ?? 0) / totalStudents) * 1000) / 10 : 0)
+  const ineligibleShare =
+    stats?.ineligible_pct ??
+    (totalStudents > 0 ? Math.round(((stats?.ineligible ?? 0) / totalStudents) * 1000) / 10 : 0)
   const assessedCount = (stats?.eligible ?? 0) + (stats?.borderline ?? 0) + (stats?.ineligible ?? 0)
-  const unassessedCount = Math.max(0, totalStudents - assessedCount)
+  const unassessedCount = stats?.unassessed_count ?? Math.max(0, totalStudents - assessedCount)
+  const unassessedShare =
+    stats?.unassessed_pct ??
+    (totalStudents > 0 ? Math.round((unassessedCount / totalStudents) * 1000) / 10 : 0)
 
   const dutyTotal = stats?.active_duty?.total ?? 0
   const dutyAssigned = stats?.active_duty?.assigned ?? 0
   const dutyUnfilled = stats?.active_duty?.unfilled ?? 0
-  const dutyPct = dutyTotal > 0 ? Math.round((dutyAssigned / dutyTotal) * 100) : 0
+  const dutyPct =
+    stats?.active_duty?.coverage_pct ??
+    (dutyTotal > 0 ? Math.round((dutyAssigned / dutyTotal) * 1000) / 10 : 0)
 
   const dutyRingColor =
     dutyPct === 100
@@ -444,12 +467,14 @@ export default function Dashboard() {
                   <span>Duty Scheduler</span>
                 </Link>
               </Button>
-              <Button size="sm" variant="outline" asChild className="transition-colors duration-200">
-                <Link href="/attendance/upload" className="inline-flex items-center gap-1.5">
-                  <Upload className="h-3.5 w-3.5 shrink-0" />
-                  <span>Upload Data</span>
-                </Link>
-              </Button>
+              {canImportAttendance && (
+                <Button size="sm" variant="outline" asChild className="transition-colors duration-200">
+                  <Link href="/attendance/upload" className="inline-flex items-center gap-1.5">
+                    <Upload className="h-3.5 w-3.5 shrink-0" />
+                    <span>Upload Data</span>
+                  </Link>
+                </Button>
+              )}
             </div>
           </header>
         </RevealItem>
@@ -682,9 +707,9 @@ export default function Dashboard() {
                           <p className="text-sm font-medium text-foreground">Follow-up and VT actions</p>
                           <p className="text-xs text-muted-foreground leading-relaxed">
                             <span className="font-mono tabular-nums font-medium text-foreground">
-                              {followUpStats.by_final_status?.action_required || 0}
+                              {followUpStats.by_final_status?.compulsory || 0}
                             </span>{" "}
-                            student{(followUpStats.by_final_status?.action_required || 0) !== 1 ? "s" : ""} missed both MST examinations and need institutional follow-up.
+                            student{(followUpStats.by_final_status?.compulsory || 0) !== 1 ? "s" : ""} missed both MST examinations and need institutional follow-up.
                           </p>
                         </div>
                       </div>
@@ -881,19 +906,21 @@ export default function Dashboard() {
                         <p className="text-xs text-muted-foreground max-w-xs">
                           Upload an attendance workbook to calculate eligibility rates.
                         </p>
-                        <Link
-                          href="/attendance/upload"
-                          className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-1")}
-                        >
-                          Upload attendance
-                        </Link>
+                        {canImportAttendance && (
+                          <Link
+                            href="/attendance/upload"
+                            className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-1")}
+                          >
+                            Upload attendance
+                          </Link>
+                        )}
                       </div>
                     ) : (
                       <div className="flex flex-col sm:flex-row items-center gap-6">
                         <DonutRing
                           size={132}
                           strokeWidth={13}
-                          centerValue={<AnimatedNumber value={stats.eligible_pct} decimals={1} suffix="%" className="text-xl" />}
+                          centerValue={<AnimatedNumber value={eligibleShare} decimals={1} suffix="%" className="text-xl" />}
                           centerLabel="eligible"
                           segments={[
                             { label: "Eligible", value: stats.eligible, colorClass: "stroke-emerald-600 dark:stroke-emerald-400" },
@@ -930,7 +957,7 @@ export default function Dashboard() {
                                   {
                                     label: "Unassessed",
                                     count: unassessedCount,
-                                    pct: Math.round((unassessedCount / totalStudents) * 100),
+                                    pct: unassessedShare,
                                     dot: "bg-muted-foreground/40",
                                     text: "text-muted-foreground",
                                   },
@@ -946,7 +973,7 @@ export default function Dashboard() {
                                 <span className={cn("font-semibold", item.text)}>
                                   {item.count.toLocaleString("en-IN")}
                                 </span>
-                                <span className="text-muted-foreground w-8 text-right">{item.pct}%</span>
+                                <span className="text-muted-foreground w-10 text-right">{item.pct}%</span>
                               </span>
                             </div>
                           ))}
@@ -971,7 +998,7 @@ export default function Dashboard() {
                     </div>
                     <Button variant="ghost" size="sm" asChild className="h-7 px-2 text-xs gap-1 shrink-0">
                       <Link href="/duties">
-                        Manage <ArrowUpRight className="h-3 w-3" />
+                        {canManageDuties ? "Manage" : "View"} <ArrowUpRight className="h-3 w-3" />
                       </Link>
                     </Button>
                   </CardHeader>
@@ -980,13 +1007,15 @@ export default function Dashboard() {
                       <div className="flex flex-col items-center justify-center text-center py-6 px-3 rounded-lg border border-dashed border-border gap-2">
                         <p className="text-xs font-medium text-foreground">No duty slots scheduled</p>
                         <p className="text-xs text-muted-foreground max-w-xs">
-                          Generate room duties against the active exam schedule.
+                          {canManageDuties
+                            ? "Generate room duties against the active exam schedule."
+                            : "Invigilation duty slots have not been published yet."}
                         </p>
                         <Link
                           href="/duties"
                           className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 text-xs mt-1")}
                         >
-                          Open Duty Scheduler
+                          {canManageDuties ? "Open Duty Scheduler" : "View Duty Roster"}
                         </Link>
                       </div>
                     ) : (
@@ -995,7 +1024,14 @@ export default function Dashboard() {
                           <DonutRing
                             size={96}
                             strokeWidth={10}
-                            centerValue={<AnimatedNumber value={dutyPct} suffix="%" className="text-lg" />}
+                            centerValue={
+                              <AnimatedNumber
+                                value={dutyPct}
+                                decimals={Number.isInteger(dutyPct) ? 0 : 1}
+                                suffix="%"
+                                className="text-lg"
+                              />
+                            }
                             centerLabel="filled"
                             segments={[
                               { label: "Assigned", value: dutyAssigned, colorClass: dutyRingColor },
@@ -1061,10 +1097,10 @@ export default function Dashboard() {
 
                     <div className="border-t border-border/70 pt-3 space-y-1">
                       {[
-                        { href: "/eligibility", label: "Eligibility audit", icon: CheckCircle2 },
-                        { href: "/follow-up", label: "VT follow-up", icon: ClipboardList },
-                        { href: "/mst-rollcall", label: "MST roll call", icon: ShieldCheck },
-                        { href: "/settings", label: "Portal settings", icon: Settings },
+                        ...(canReadEligibility ? [{ href: "/eligibility", label: "Eligibility audit", icon: CheckCircle2 }] : []),
+                        ...(canReadVt ? [{ href: "/follow-up", label: "VT follow-up", icon: ClipboardList }] : []),
+                        ...(canMarkAttendance ? [{ href: "/mst-rollcall", label: "MST roll call", icon: ShieldCheck }] : []),
+                        ...(canAccessSettings ? [{ href: "/settings", label: "Portal settings", icon: Settings }] : []),
                       ].map(({ href, label, icon: Icon }) => (
                         <Link
                           key={href}
@@ -1113,9 +1149,11 @@ export default function Dashboard() {
                         <p className="text-xs text-muted-foreground max-w-sm">
                           Upload an attendance workbook to populate class-by-class eligibility metrics.
                         </p>
-                        <Button size="sm" variant="outline" asChild className="h-8 text-xs mt-1">
-                          <Link href="/attendance/upload">Upload attendance</Link>
-                        </Button>
+                        {canImportAttendance && (
+                          <Button size="sm" variant="outline" asChild className="h-8 text-xs mt-1">
+                            <Link href="/attendance/upload">Upload attendance</Link>
+                          </Button>
+                        )}
                       </div>
                     ) : (
                       <div className="overflow-x-auto">
@@ -1217,9 +1255,11 @@ export default function Dashboard() {
                         <p className="text-xs text-muted-foreground max-w-xs">
                           Imports, manual eligibility overrides, and duty changes will be logged here.
                         </p>
-                        <Button size="sm" variant="outline" asChild className="h-8 text-xs mt-1">
-                          <Link href="/attendance/upload">Upload attendance</Link>
-                        </Button>
+                        {canImportAttendance && (
+                          <Button size="sm" variant="outline" asChild className="h-8 text-xs mt-1">
+                            <Link href="/attendance/upload">Upload attendance</Link>
+                          </Button>
+                        )}
                       </div>
                     ) : (
                       <div className="divide-y divide-border/50 -my-2">
