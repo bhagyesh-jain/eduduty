@@ -109,7 +109,7 @@ export function AIChat({ selectedPrompt, onPromptConsumed }: {
       id: '0',
       role: 'assistant',
       type: 'answer',
-      content: "Hi! I'm your MST assistant. Ask me anything — eligibility counts, VT candidates, attendance breakdowns — or say things like \"override roll 2301 for MST-1, medical leave\" or \"PDF for roll 2301\".",
+      content: "Hi! I'm your MST assistant. Ask me anything — eligibility counts, VT candidates, attendance breakdowns — or say \"override roll <enrollment number> for MST-1, medical leave\" or \"PDF for roll <enrollment number>\" using a real student roll number.",
     },
   ])
   const [input, setInput]           = useState('')

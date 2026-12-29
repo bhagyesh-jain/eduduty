@@ -46,8 +46,8 @@ export default function AIPage() {
     'What classrooms are configured for MST?',
     'How does duty scheduling work?',
     'Who are the VT candidates after MST-2?',
-    'PDF for roll 241001',
-    ...(canWriteAi ? ['Override roll 241001 for MST-1, medical leave'] : []),
+    'How do I get a PDF report for a student by roll number?',
+    ...(canWriteAi ? ['How do I override eligibility for a student?'] : []),
   ]
 
   return (
@@ -72,7 +72,6 @@ export default function AIPage() {
       <div className="flex flex-wrap gap-2 text-xs">
         {[
           { icon: <Cloud className="h-3 w-3" />, label: 'Cloud AI — Groq or Gemini (no local install)' },
-          { icon: <Lock className="h-3 w-3" />,  label: 'Data never leaves your server' },
           { icon: <Lock className="h-3 w-3" />,   label: 'Writes need human confirmation' },
           { icon: <Cpu className="h-3 w-3" />,   label: 'Falls back to Ollama if available' },
         ].map(chip => (

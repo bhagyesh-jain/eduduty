@@ -1345,6 +1345,8 @@ def dashboard_stats(
 
     return {
         "exam_label": exam_label,
+        "eligibility_threshold_pct": crud.get_eligibility_threshold(db),
+        "borderline_min_pct": max(0, crud.get_eligibility_threshold(db) - 5),
         "total_students": total,
         "eligible": n_eligible,
         "eligible_pct": _pct(n_eligible),
