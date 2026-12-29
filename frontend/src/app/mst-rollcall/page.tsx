@@ -370,7 +370,7 @@ export default function RollCallPage() {
 
             {canMarkAttendance && (
               <>
-                <Button variant="outline" size="sm" className="h-8" onClick={markAllPresent}>
+                <Button variant="outline" size="sm" className="h-8" onClick={markAllPresent} disabled={students.length === 0}>
                   <CheckCircle2 className="h-3.5 w-3.5 mr-1.5 text-emerald-500" />
                   All Present
                 </Button>

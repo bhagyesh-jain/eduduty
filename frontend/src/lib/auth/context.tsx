@@ -47,8 +47,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let lastMeToken: string | null = null
     const apiBase = getApiBaseUrl()
 
-    const syncMeProfile = async (accessToken: string) => {
-      if (lastMeToken === accessToken) return
+    const syncMeProfile = async (accessToken: string): Promise<boolean> => {
+      if (lastMeToken === accessToken) return true
       try {
         const meRes = await fetch(`${apiBase}/auth/me`, {
           headers: { Authorization: `Bearer ${accessToken}` },
@@ -59,10 +59,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const me = await meRes.json()
           if (me?.role) setRole(me.role)
           if (me && 'faculty_id' in me) setFacultyId(me.faculty_id ?? null)
+          return Boolean(me?.role)
         }
       } catch {
-        // Fallback to authoritative app_metadata claims if backend is unreachable during boot
+        // Caller decides the fallback only after this authoritative check settles.
       }
+      return false
     }
 
     supabase.auth
@@ -77,15 +79,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setSession(sbSession)
           setUser(sbSession.user)
           const appRole = sbSession.user.app_metadata?.role as string | undefined
-          const resolvedRole = appRole || 'VIEWER'
           const resolvedFacId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
-          setRole(resolvedRole)
+          // Never flash a guessed VIEWER role while /auth/me is still resolving.
+          setRole(appRole || null)
           setFacultyId(resolvedFacId)
           if (appRole) {
             setLoading(false)
             void syncMeProfile(sbSession.access_token)
           } else {
-            await syncMeProfile(sbSession.access_token)
+            const resolved = await syncMeProfile(sbSession.access_token)
+            if (isMounted && !resolved) setRole('VIEWER')
             if (isMounted) setLoading(false)
           }
           return
@@ -117,11 +120,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         )
         setSession(sbSession)
         setUser(sbSession.user)
-        const userRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
-        setRole(userRole)
+        const userRole = sbSession.user.app_metadata?.role as string | undefined
+        setRole(userRole || null)
         const facId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
         setFacultyId(facId)
-        void syncMeProfile(sbSession.access_token)
+        if (userRole) {
+          setLoading(false)
+          void syncMeProfile(sbSession.access_token)
+        } else {
+          setLoading(true)
+          void syncMeProfile(sbSession.access_token).then((resolved) => {
+            if (!resolved) setRole('VIEWER')
+            setLoading(false)
+          })
+          return
+        }
       } else {
         lastMeToken = null
         setCachedAccessToken(null, 0)
