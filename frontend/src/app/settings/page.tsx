@@ -1233,6 +1233,7 @@ function SystemTab() {
     )
   })
   const [refreshing, setRefreshing] = useState(false)
+  const [thresholdPct, setThresholdPct] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const loadAll = useCallback(async (isManual = false) => {
@@ -1241,13 +1242,14 @@ function SystemTab() {
     else setLoading((prev) => prev && !info)
     setError(null)
     try {
-      const [sysRes, healthRes, classesRes, facultyRes, roomsRes, examsRes] = await Promise.all([
+      const [sysRes, healthRes, classesRes, facultyRes, roomsRes, examsRes, eligRes] = await Promise.all([
         apiFetch('/health', { bypassCache: true }),
         apiFetch('/ai/health', { bypassCache: true }),
         apiFetch('/classes', { bypassCache: true }),
         apiFetch('/faculty', { bypassCache: true }),
         apiFetch('/rooms', { bypassCache: true }),
         apiFetch('/mst/exams', { bypassCache: true }),
+        apiFetch('/eligibility/settings', { bypassCache: true }).catch(() => null),
       ])
 
       if (!sysRes.ok) {
@@ -1264,6 +1266,7 @@ function SystemTab() {
       ])
 
       if (healthJson) setHealth(healthJson)
+      if (eligRes?.ok) { const cfg = await eligRes.json().catch(() => null); if (cfg?.threshold_pct) setThresholdPct(cfg.threshold_pct) }
       setInfo({
         classes: Array.isArray(classesJson) ? classesJson.length : 0,
         faculty: Array.isArray(facultyJson) ? facultyJson.length : 0,
@@ -1380,9 +1383,9 @@ function SystemTab() {
         <CardContent>
           <div className="grid gap-3 sm:grid-cols-3">
             {[
-              { label: 'Eligible threshold', value: '>= 50%', desc: 'Overall attendance required to sit the exam' },
-              { label: 'Borderline zone', value: '45–49%', desc: 'HOD review required before final decision' },
-              { label: 'Not eligible', value: '< 45%', desc: 'Student is barred unless HOD grants an override' },
+              { label: 'Eligible threshold', value: thresholdPct ? `>= ${thresholdPct}%` : 'Loading…', desc: 'Overall attendance required to sit the exam' },
+              { label: 'Borderline zone', value: thresholdPct ? `${Math.max(0, thresholdPct - 5)}–${thresholdPct - 0.1}%` : 'Loading…', desc: 'HOD review required before final decision' },
+              { label: 'Not eligible', value: thresholdPct ? `< ${Math.max(0, thresholdPct - 5)}%` : 'Loading…', desc: 'Student is barred unless HOD grants an override' },
             ].map(rule => (
               <div key={rule.label} className="rounded-lg border p-4 space-y-1">
                 <div className="text-xs text-muted-foreground font-medium uppercase tracking-wide">{rule.label}</div>
@@ -1596,6 +1599,10 @@ function LoginsTab({
             </Button>
           )}
         </CardHeader>
+        <div className="px-4 py-2 text-xs text-muted-foreground border-b">
+          {users.filter((u) => u.faculty_name).length} of {users.length} accounts linked to a faculty profile
+          {users.some((u) => !u.faculty_name) ? ' — unlinked accounts have no faculty scope until linked via Edit.' : '.'}
+        </div>
         <CardContent className="p-0 overflow-x-auto">
           {loading ? (
             <div className="p-8 text-center text-xs text-muted-foreground flex items-center justify-center gap-2">
@@ -1632,7 +1639,7 @@ function LoginsTab({
                       {u.faculty_name ? (
                         <span className="font-medium text-foreground">{u.faculty_name}</span>
                       ) : (
-                        <span className="text-muted-foreground">Unlinked</span>
+                        <span className="text-amber-600 dark:text-amber-400">Not linked to faculty — use Edit to link</span>
                       )}
                     </td>
                     <td className="py-2.5 px-3">
@@ -1640,7 +1647,7 @@ function LoginsTab({
                         variant={u.linked_status === 'active' ? 'default' : 'secondary'}
                         className="text-[10px]"
                       >
-                        {u.linked_status === 'active' ? 'Signed in' : 'Pending first login'}
+                        {u.linked_status === 'active' ? 'Account active' : 'Pending first login'}
                       </Badge>
                     </td>
                     {canManage && (

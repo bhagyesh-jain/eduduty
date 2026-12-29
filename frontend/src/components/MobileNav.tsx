@@ -149,7 +149,7 @@ export function MobileNav() {
                     aria-current={active ? "page" : undefined}
                     onClick={() => setIsOpen(false)}
                     className={cn(
-                      "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors min-h-[44px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium min-h-[44px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
                         ? "bg-primary text-primary-foreground shadow-sm font-semibold"
                         : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"

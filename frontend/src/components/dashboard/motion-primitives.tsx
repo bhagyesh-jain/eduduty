@@ -38,53 +38,14 @@ export function AnimatedNumber({
   suffix?: string
   className?: string
 }) {
-  const prefersReduced = useReducedMotion()
-  const ref = useRef<HTMLSpanElement>(null)
-  const motionVal = useMotionValue(0)
-  const prevRef = useRef<number>(0)
-
-  const format = (n: number) =>
+  // Render the final value immediately: count-up briefly showed wrong totals.
+  const formatted =
     decimals > 0
-      ? n.toFixed(decimals)
-      : Math.round(n).toLocaleString("en-IN")
-
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-
-    const formatNum = (n: number) =>
-      decimals > 0
-        ? n.toFixed(decimals)
-        : Math.round(n).toLocaleString("en-IN")
-
-    if (prefersReduced) {
-      motionVal.set(value)
-      el.textContent = `${formatNum(value)}${suffix}`
-      prevRef.current = value
-      return
-    }
-
-    const from = prevRef.current
-    motionVal.set(from)
-    el.textContent = `${formatNum(from)}${suffix}`
-
-    const controls = animate(motionVal, value, {
-      duration: 0.55,
-      ease: DASHBOARD_EASE,
-      onUpdate: (latest) => {
-        if (ref.current) {
-          ref.current.textContent = `${formatNum(latest)}${suffix}`
-        }
-      },
-    })
-    prevRef.current = value
-
-    return () => controls.stop()
-  }, [value, decimals, suffix, prefersReduced, motionVal])
-
+      ? value.toFixed(decimals)
+      : Math.round(value).toLocaleString("en-IN")
   return (
-    <span ref={ref} className={cn("font-mono tabular-nums", className)}>
-      {format(value)}
+    <span className={cn("font-mono tabular-nums", className)}>
+      {formatted}
       {suffix}
     </span>
   )

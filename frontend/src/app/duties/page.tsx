@@ -101,6 +101,7 @@ export default function DutiesPage() {
 
   const [activeTab, setActiveTab] = useState<"proposal" | "active">("proposal")
   const [exams, setExams] = useState<Exam[]>(initialExams)
+  const [loadingExams, setLoadingExams] = useState(initialExams.length === 0)
   const [facultyList, setFacultyList] = useState<Faculty[]>(() => getCachedJson<Faculty[]>("/faculty") ?? [])
   const [rooms, setRooms] = useState<Room[]>(() => getCachedJson<Room[]>("/rooms") ?? [])
   const [selectedExams, setSelectedExams] = useState<number[]>(() => initialExams.map((x) => x.id))
@@ -171,6 +172,7 @@ export default function DutiesPage() {
       apiFetch("/rooms", { bypassCache: true }).then((r) => (r.ok ? r.json() : [])),
     ])
       .then(([e, f, r]) => {
+        setLoadingExams(false)
         setExams(e)
         setFacultyList(f)
         setRooms(r)
@@ -179,7 +181,7 @@ export default function DutiesPage() {
           setActiveExamId((prev) => prev ?? e[0].id)
         }
       })
-      .catch(() => {})
+      .catch(() => { setLoadingExams(false) })
   }, [authLoading, session])
 
   // Load active duties for the selected exam
@@ -543,7 +545,9 @@ export default function DutiesPage() {
               </div>
             </CardHeader>
             <CardContent className="px-5 pb-5">
-              {exams.length === 0 ? (
+              {loadingExams && exams.length === 0 ? (
+                <p className="text-sm text-muted-foreground py-2 flex items-center gap-2"><RefreshCw className="h-3.5 w-3.5 animate-spin" /> Loading exams…</p>
+              ) : exams.length === 0 ? (
                 <p className="text-sm text-muted-foreground py-2">No exams found. Register exams in the Seating tab.</p>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
@@ -649,12 +653,12 @@ export default function DutiesPage() {
                   <CardContent className="p-4 flex items-center justify-between">
                     <div>
                       <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                        Exams Covered
+                        Exams Checked
                       </div>
                       <div className="text-3xl font-bold font-mono text-foreground tabular-nums mt-0.5">
                         {proposalResult.stats.exams}
                       </div>
-                      <div className="text-[11px] text-muted-foreground mt-0.5">{editableProposal.length > 0 ? "Ready to review & apply" : "No assignments proposed"}</div>
+                      <div className="text-[11px] text-muted-foreground mt-0.5">{editableProposal.length > 0 ? "Ready to review & apply" : `${proposalResult.skipped_exams?.length ?? 0} skipped — prerequisites missing`}</div>
                     </div>
                     <div className="h-10 w-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center">
                       <Calendar className="h-5 w-5" />

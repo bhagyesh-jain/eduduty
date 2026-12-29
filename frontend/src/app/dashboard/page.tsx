@@ -40,6 +40,8 @@ type ClassRow = {
 
 type Stats = {
   exam_label: string
+  eligibility_threshold_pct?: number
+  borderline_min_pct?: number
   total_students: number
   eligible: number
   eligible_pct: number
@@ -579,7 +581,7 @@ export default function Dashboard() {
               <KpiCard
                 label="Total students"
                 value={stats.total_students}
-                sub={`${stats.per_class.length} enrolled class${stats.per_class.length !== 1 ? "es" : ""}`}
+                sub={`${stats.per_class.filter((c) => c.students > 0).length} classes with students · ${stats.per_class.length} total`}
                 icon={Users}
                 dotClass="bg-foreground/40"
                 delay={0.04}
@@ -597,7 +599,7 @@ export default function Dashboard() {
               <KpiCard
                 label="Borderline attendance"
                 value={stats.borderline}
-                sub="45–49.9% band requiring review"
+                sub={`${stats.borderline_min_pct ?? Math.max(0, (stats.eligibility_threshold_pct ?? 50) - 5)}–${(stats.eligibility_threshold_pct ?? 50) - 0.1}% band requiring review`}
                 icon={Clock}
                 dotClass="bg-amber-500 dark:bg-amber-400"
                 barPct={borderlineShare}
@@ -607,7 +609,7 @@ export default function Dashboard() {
               <KpiCard
                 label="Not eligible"
                 value={stats.ineligible}
-                sub="Below 45% attendance threshold"
+                sub={`Below ${stats.borderline_min_pct ?? Math.max(0, (stats.eligibility_threshold_pct ?? 50) - 5)}% attendance (threshold ${stats.eligibility_threshold_pct ?? 50}%)`}
                 icon={BadgeAlert}
                 dotClass="bg-rose-600 dark:bg-rose-400"
                 barPct={ineligibleShare}
