@@ -28,6 +28,11 @@ import json
 import os
 import re
 import datetime
+import hashlib
+import hmac
+import logging
+import time
+import uuid
 from typing import Optional
 import httpx
 from dotenv import load_dotenv
@@ -40,6 +45,65 @@ from sqlalchemy import text
 import models
 import crud
 from database import get_readonly_connection
+
+logger = logging.getLogger(__name__)
+
+# ── Trusted Identity Context Configuration (Stage B4.2B.2 & B4.2B.5) ──────────
+KNOWN_INSECURE_DEV_SECRET = "eduduty_insecure_default_hmac_secret_for_dev_only_32b"
+
+
+def get_rls_hmac_secret() -> str:
+    """
+    Retrieve and validate the HMAC signing key for PostgreSQL Row-Level Security identity context.
+    Fails closed if the secret is missing, empty, matches known insecure development defaults,
+    or has insufficient entropy (< 32 characters).
+    """
+    secret = os.environ.get("EDUDUTY_RLS_HMAC_SECRET", "").strip()
+    if not secret:
+        raise RuntimeError(
+            "CRITICAL SECURITY CONFIGURATION ERROR: EDUDUTY_RLS_HMAC_SECRET environment variable "
+            "is missing or empty. A secure high-entropy signing secret must be supplied."
+        )
+    if secret == KNOWN_INSECURE_DEV_SECRET:
+        raise RuntimeError(
+            "CRITICAL SECURITY CONFIGURATION ERROR: The known insecure development signing secret "
+            "is rejected. Production and deployable environments must configure a unique, high-entropy secret."
+        )
+    if len(secret) < 32:
+        raise RuntimeError(
+            "CRITICAL SECURITY CONFIGURATION ERROR: EDUDUTY_RLS_HMAC_SECRET has insufficient entropy "
+            "(minimum 32 characters required)."
+        )
+    return secret
+
+
+def mint_signed_identity_context(current_user: Optional[models.User]) -> dict:
+    """
+    Generate an authenticated, cryptographically signed identity context for PostgreSQL queries.
+    Prevents unauthorized GUC manipulation or identity spoofing by untrusted database roles.
+    """
+    user_id_str = str(current_user.id) if (current_user and current_user.id is not None) else ""
+    fac_id_str = str(current_user.faculty_id) if (current_user and current_user.faculty_id is not None) else ""
+    role_str = (current_user.role or "").strip().lower() if current_user else ""
+    issued_at = str(int(time.time()))
+    nonce = uuid.uuid4().hex[:16]
+
+    secret = get_rls_hmac_secret()
+    canonical_payload = f"{user_id_str}:{fac_id_str}:{role_str}:{issued_at}:{nonce}"
+    sig = hmac.new(
+        secret.encode("utf-8"),
+        canonical_payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    return {
+        "uid": user_id_str,
+        "fac_id": fac_id_str,
+        "role": role_str,
+        "ts": issued_at,
+        "nonce": nonce,
+        "sig": sig,
+    }
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 # Cloud-first: the AI works wherever the backend is hosted — no local Ollama needed.
@@ -100,36 +164,38 @@ READ_SYSTEM_PROMPT = """
 You are a read-only SQL assistant for an MST (midterm exam) operations database.
 You may ONLY query these views (no other tables):
 
-- ai_eligibility_summary(class_name, class_year, mst_label, mst_exam_id, eligible_count, ineligible_count, missing_count)
-- ai_attendance_summary(class_name, class_year, roll_number, student_name, overall_pct, lowest_subject_pct, mst_exam_id, mst_label)
-- ai_vt_candidates(class_name, class_year, roll_number, student_name, mst1_status, mst2_status)
-- ai_duty_roster(mst_label, exam_date, room_number, faculty_name, duty_status)
-- v_vt_follow_up_status(roll_number, student_name, class_name, class_year, mst_1_label, mst_2_label,
+- ai_eligibility_summary(class_name, mst_label, eligible_count, borderline_count, ineligible_count, missing_count)
+- ai_attendance_summary(class_name, mst_label, roll_number, student_name, overall_pct, lowest_subject_pct)
+- ai_vt_candidates(class_name, roll_number, student_name, mst1_status, mst2_status)
+- ai_duty_roster(mst_label, exam_date, room_number, faculty_name, faculty_id, duty_status)
+- v_vt_follow_up_status(roll_number, student_name, class_name, mst_1_label, mst_2_label,
     mst_1_appeared, mst_2_appeared, calculated_status, final_status, overridden,
     override_reason, rule_version, updated_at)
   calculated_status/final_status are one of: not_required, compulsory, under_review, excused, completed.
   mst_1_appeared/mst_2_appeared are TRUE (present), FALSE (absent), or NULL (missing record).
-  class_year is 2 for 2nd Year (Semester 3/4) and 3 for 3rd Year (Semester 5/6).
-  class_name is 'CI-1', 'CI-2', 'CY', or 'CI-1 (Yr 3)', etc.
+  class_name distinguishes sections and years (e.g. 'CI-1', 'CI-2', 'CY', 'CI-1 (Yr 3)', etc.).
 
 Rules:
 1. Only generate SELECT statements.
 2. No subqueries that touch tables not in the list above.
 3. Return ONLY the SQL, nothing else. No markdown, no explanation.
-4. Distinguish clearly between MST-1 and MST-2, between classes (CI-1, CI-2, CY), and between years (class_year=2 vs class_year=3).
+4. Distinguish clearly between MST-1 and MST-2 (`mst_label`) and between classes (`class_name`). Use ONLY the exact columns listed above.
 
 Examples:
-Q: How many 2nd year CI-1 students are eligible for MST-1?
-A: SELECT eligible_count FROM ai_eligibility_summary WHERE class_name LIKE '%CI-1%' AND class_year=2 AND mst_label='MST-1';
+Q: How many CI-1 students are eligible for MST-1?
+A: SELECT class_name, mst_label, eligible_count, borderline_count, ineligible_count FROM ai_eligibility_summary WHERE class_name LIKE '%CI-1%' AND mst_label='MST-1';
+
+Q: Show eligible students for MST-1 and MST-2
+A: SELECT class_name, mst_label, eligible_count, borderline_count, ineligible_count, missing_count FROM ai_eligibility_summary ORDER BY mst_label, class_name;
 
 Q: List borderline students in CI-2
-A: SELECT roll_number, student_name, overall_pct FROM ai_attendance_summary WHERE class_name LIKE '%CI-2%' AND overall_pct >= 45 AND overall_pct < 50;
+A: SELECT roll_number, student_name, class_name, mst_label, overall_pct FROM ai_attendance_summary WHERE class_name LIKE '%CI-2%' AND overall_pct >= 45 AND overall_pct < 50;
 
-Q: Who is absent in both MST-1 and MST-2 in 2nd year?
-A: SELECT roll_number, student_name, class_name FROM v_vt_follow_up_status WHERE class_year=2 AND final_status='compulsory';
+Q: Who is absent in both MST-1 and MST-2?
+A: SELECT roll_number, student_name, class_name FROM v_vt_follow_up_status WHERE final_status='compulsory';
 
-Q: What are the VT candidate stats for 3rd year?
-A: SELECT final_status, COUNT(*) FROM v_vt_follow_up_status WHERE class_year=3 GROUP BY final_status;
+Q: What are the VT candidate stats?
+A: SELECT final_status, COUNT(*) AS count FROM v_vt_follow_up_status GROUP BY final_status;
 """
 
 WRITE_SYSTEM_PROMPT = """
@@ -281,7 +347,7 @@ def _validate_read_sql(sql: str) -> str:
     # Reject semicolon chaining
     stripped = raw.rstrip(";").strip()
     if ";" in stripped:
-        raise ValueError("Multi-statement SQL queries or semicolon-chaining are forbidden.")
+        raise ValueError("Multi-statement SQL queries are forbidden.")
 
     # Reject PRAGMA or ATTACH
     upper_raw = raw.upper()
@@ -305,7 +371,7 @@ def _validate_read_sql(sql: str) -> str:
         raise ValueError("Exactly one SQL statement is allowed.")
 
     stmt = statements[0]
-    if stmt is None or not isinstance(stmt, exp.Select):
+    if stmt is None or not isinstance(stmt, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
         raise ValueError("Only SELECT statements are allowed.")
 
     # Block destructive or administrative operations inside CTEs or subqueries
@@ -317,22 +383,189 @@ def _validate_read_sql(sql: str) -> str:
         if list(stmt.find_all(forbidden)):
             raise ValueError("Query contains forbidden data manipulation or administrative operations.")
 
-    # Collect CTE aliases
+    # Collect CTE aliases across the entire query AST and forbid shadowing allowed views
     cte_names = set()
-    if stmt.ctes:
-        for cte in stmt.ctes:
-            if cte.alias_or_name:
-                cte_names.add(cte.alias_or_name.lower())
+    for cte in stmt.find_all(exp.CTE):
+        if cte.alias_or_name:
+            cte_alias = cte.alias_or_name.lower()
+            if cte_alias in ALLOWED_READ_VIEWS:
+                raise ValueError(f"CTE alias '{cte_alias}' cannot shadow protected reporting views.")
+            cte_names.add(cte_alias)
 
-    # Ensure all tables/views referenced are in ALLOWED_READ_VIEWS
-    tables = [t.name.lower() for t in stmt.find_all(exp.Table) if t.name]
-    for table in tables:
-        if table in cte_names:
+    # Ensure all tables/views referenced are unqualified and in ALLOWED_READ_VIEWS
+    for t in stmt.find_all(exp.Table):
+        if t.db or t.catalog:
+            raise ValueError("Schema-qualified table names are forbidden.")
+        table = (t.name or "").lower()
+        if not table or table in cte_names:
             continue
         if table not in ALLOWED_READ_VIEWS:
             raise ValueError(f"Access to '{table}' is not permitted. Allowed: {sorted(ALLOWED_READ_VIEWS)}")
 
     return stripped
+
+
+# ── Structured Reporting Operations (Production Path) ─────────────────────────
+
+STRUCTURED_REPORTING_OPS = {
+    "get_eligibility_summary": {
+        "description": "Aggregated count of eligible, borderline, ineligible, and missing students per class/exam.",
+        "view": "ai_eligibility_summary",
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": False,
+        "allowed_args": {"class_name", "mst_label"},
+    },
+    "get_attendance_summary": {
+        "description": "Per-student overall and lowest subject attendance percentages.",
+        "view": "ai_attendance_summary",
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"class_name", "roll_number", "min_pct", "max_pct"},
+    },
+    "get_vt_candidates": {
+        "description": "List students flagged for Virtual Test candidates based on MST status.",
+        "view": "ai_vt_candidates",
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"class_name", "roll_number"},
+    },
+    "get_duty_roster": {
+        "description": "Invigilation duty allocation details per exam date, room, and faculty.",
+        "view": "ai_duty_roster",
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"mst_label", "room_number", "faculty_name"},
+    },
+    "get_vt_follow_up_status": {
+        "description": "VT follow-up statuses, appearance records, and override reasons.",
+        "view": "v_vt_follow_up_status",
+        "permitted_roles": {"SUPER_ADMIN", "ADMIN", "EXAM_COORDINATOR", "FACULTY"},
+        "pii": True,
+        "allowed_args": {"class_name", "roll_number", "final_status"},
+    },
+}
+
+STRUCTURED_READ_PROMPT = """
+You are a reporting assistant for an MST (midterm exam) operations database.
+Your job is to select the appropriate reporting operation and extract typed arguments as JSON.
+
+Available operations:
+1. get_eligibility_summary
+   Arguments: {"class_name": "...", "mst_label": "MST-1 or MST-2"}
+
+2. get_attendance_summary
+   Arguments: {"class_name": "...", "roll_number": "...", "min_pct": float, "max_pct": float}
+
+3. get_vt_candidates
+   Arguments: {"class_name": "...", "roll_number": "..."}
+
+4. get_duty_roster
+   Arguments: {"mst_label": "...", "room_number": "...", "faculty_name": "..."}
+
+5. get_vt_follow_up_status
+   Arguments: {"class_name": "...", "roll_number": "...", "final_status": "compulsory|excused|completed|not_required|under_review"}
+
+Rules:
+1. Return ONLY valid JSON: {"operation": "<op_name>", "arguments": {...}}
+2. Omit any arguments that are not explicitly present in the query.
+3. If the request is ambiguous or does not match these operations, return: {"operation": "unsupported", "arguments": {}}
+"""
+
+
+def execute_structured_reporting_op(
+    op_name: str,
+    args: dict,
+    read_db: Session,
+    current_user: Optional[models.User] = None,
+    scope_class_names: Optional[set] = None,
+    user_faculty_name: Optional[str] = None,
+) -> dict:
+    """
+    Execute a production-grade fixed reporting query with typed arguments and server-enforced scope.
+    The LLM chooses the operation and arguments; the server owns SQL generation and authorization.
+    """
+    if op_name not in STRUCTURED_REPORTING_OPS:
+        raise ValueError(f"Unknown reporting operation '{op_name}'. Allowed: {set(STRUCTURED_REPORTING_OPS.keys())}")
+
+    meta = STRUCTURED_REPORTING_OPS[op_name]
+    user_role = current_user.role if current_user else "VIEWER"
+    if user_role not in meta["permitted_roles"]:
+        raise ValueError(f"Role '{user_role}' is not authorized to execute operation '{op_name}'.")
+
+    view_name = meta["view"]
+    where_clauses = []
+    params = {}
+
+    # 1. Enforce Server-Derived Role Scope on student reporting views
+    if scope_class_names is not None and view_name != "ai_duty_roster":
+        if scope_class_names:
+            p_keys = []
+            for idx, cname in enumerate(sorted(scope_class_names)):
+                pk = f"scope_cls_{idx}"
+                params[pk] = cname
+                p_keys.append(f":{pk}")
+            where_clauses.append(f"class_name IN ({', '.join(p_keys)})")
+        else:
+            where_clauses.append("1=0")
+
+    # 2. Process Typed User Arguments
+    for key, val in (args or {}).items():
+        if key not in meta["allowed_args"] or val is None:
+            continue
+        if key == "class_name":
+            params["arg_cname"] = str(val).strip()
+            where_clauses.append("class_name = :arg_cname")
+        elif key == "mst_label":
+            params["arg_mst"] = str(val).strip()
+            where_clauses.append("mst_label = :arg_mst")
+        elif key == "roll_number":
+            params["arg_roll"] = str(val).strip()
+            where_clauses.append("roll_number = :arg_roll")
+        elif key == "room_number":
+            params["arg_room"] = str(val).strip()
+            where_clauses.append("room_number = :arg_room")
+        elif key == "faculty_name":
+            params["arg_fac"] = f"%{str(val).strip()}%"
+            where_clauses.append("LOWER(faculty_name) LIKE LOWER(:arg_fac)")
+        elif key == "final_status":
+            params["arg_status"] = str(val).strip()
+            where_clauses.append("final_status = :arg_status")
+        elif key == "min_pct":
+            try:
+                params["arg_min_pct"] = float(val)
+                where_clauses.append("overall_pct >= :arg_min_pct")
+            except (ValueError, TypeError):
+                where_clauses.append("1=0")
+        elif key == "max_pct":
+            try:
+                params["arg_max_pct"] = float(val)
+                where_clauses.append("overall_pct <= :arg_max_pct")
+            except (ValueError, TypeError):
+                where_clauses.append("1=0")
+
+    where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    sql = f"SELECT * FROM {view_name}{where_sql}"
+
+    is_pg = _is_pg_session(read_db)
+    try:
+        if is_pg:
+            _inject_pg_identity_context(read_db, current_user)
+        rows = read_db.execute(text(sql), params).fetchmany(100)
+        data = [dict(r._mapping) for r in rows]
+    finally:
+        if is_pg:
+            try:
+                read_db.rollback()
+            except Exception:
+                pass
+
+    return {
+        "operation": op_name,
+        "view": view_name,
+        "pii_contained": meta["pii"],
+        "count": len(data),
+        "data": data,
+    }
 
 
 # ── Write op dispatcher ────────────────────────────────────────────────────────
@@ -457,25 +690,31 @@ def execute_write_op(
 
         avail_list = crud.check_faculty_availability(db, day or "MON", start, end)
         fac_avail = next((a for a in avail_list if a.faculty_id == faculty.id), None)
-        if fac_avail and fac_avail.status in ("Blocked", "Exempt"):
-            raise ValueError(f"Faculty '{faculty.name}' cannot be assigned due to conflict: {fac_avail.status} ({fac_avail.reason})")
+        if crud.is_faculty_exempt(faculty) or (fac_avail and fac_avail.status in ("Blocked", "Exempt")):
+            reason = fac_avail.reason if fac_avail else "Exempt from invigilation duty"
+            status_lbl = fac_avail.status if fac_avail else "Exempt"
+            raise ValueError(f"Faculty '{faculty.name}' cannot be assigned due to conflict: {status_lbl} ({reason})")
 
         existing_duty = db.query(models.InvigilationDuty).filter(
             models.InvigilationDuty.mst_exam_id == exam.id,
             models.InvigilationDuty.faculty_id == faculty.id,
-            models.InvigilationDuty.room_id != room.id
+            models.InvigilationDuty.status == "Assigned",
         ).first()
         if existing_duty:
-            raise ValueError(f"Faculty '{faculty.name}' is already assigned to another room for {label}.")
+            raise ValueError(f"Faculty '{faculty.name}' is already assigned to a room for {label}.")
 
-        duty = db.query(models.InvigilationDuty).filter_by(
-            mst_exam_id=exam.id, room_id=room.id
-        ).first()
+        duty = (
+            db.query(models.InvigilationDuty)
+            .filter(
+                models.InvigilationDuty.mst_exam_id == exam.id,
+                models.InvigilationDuty.room_id == room.id,
+                models.InvigilationDuty.status != "Assigned",
+            )
+            .first()
+        )
         if not duty:
             duty = models.InvigilationDuty(mst_exam_id=exam.id, room_id=room.id, status="Unfilled")
             db.add(duty)
-        elif duty.status == "Assigned" and duty.faculty_id != faculty.id:
-            raise ValueError("Duty already assigned to another faculty. Use replace workflow.")
 
         duty.faculty_id = faculty.id
         duty.status = "Assigned"
@@ -499,7 +738,50 @@ def execute_write_op(
 
 # ── Main AI query handler ──────────────────────────────────────────────────────
 
-async def handle_ai_message(message: str, db: Session, read_db: Optional[Session] = None) -> dict:
+def _is_pg_session(session: Optional[Session]) -> bool:
+    if session is None:
+        return False
+    try:
+        bind = session.get_bind()
+        return bool(bind and bind.dialect.name == "postgresql")
+    except Exception:
+        return False
+
+
+def _inject_pg_identity_context(reader_session: Session, current_user: Optional[models.User]) -> None:
+    """Apply signed session GUCs on PostgreSQL read_db connections for RLS views."""
+    if not _is_pg_session(reader_session):
+        return
+    ctx = mint_signed_identity_context(current_user)
+    reader_session.execute(
+        text("""
+            SELECT set_config('app.current_user_id', :uid, true),
+                   set_config('app.current_faculty_id', :fac_id, true),
+                   set_config('app.current_user_role', :role, true),
+                   set_config('app.current_context_issued_at', :ts, true),
+                   set_config('app.current_context_nonce', :nonce, true),
+                   set_config('app.current_context_signature', :sig, true)
+        """),
+        ctx,
+    )
+
+
+def _match_exam_from_message(msg_lower: str, exams: list[models.MstExam]) -> Optional[models.MstExam]:
+    for e in exams:
+        lbl = (e.label or "").lower()
+        if lbl and (lbl in msg_lower or lbl.replace("-", " ") in msg_lower or lbl.replace("-", "") in msg_lower):
+            return e
+    return None
+
+
+async def handle_ai_message(
+    message: str,
+    db: Session,
+    read_db: Optional[Session] = None,
+    scope_class_names: Optional[set] = None,
+    user_faculty_name: Optional[str] = None,
+    current_user: Optional[models.User] = None,
+) -> dict:
     """
     Route a user message to read, write, or PDF path.
     Returns a dict:
@@ -509,14 +791,15 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
     msg_lower = message.lower().strip()
 
     # ── PDF intent detection ──────────────────────────────────────────────────
-    if any(k in msg_lower for k in ["pdf", "download", "print", "report card"]):
+    if any(k in msg_lower for k in ["pdf", "download", "print", "report card", "export"]):
         # 1. Look for roll number candidate and verify against DB
         roll_tokens = re.findall(r"\b[A-Za-z0-9_-]{3,}\b", message)
         stop_words = {
             "pdf", "download", "print", "report", "card", "student", "roll", "for",
             "the", "get", "give", "show", "view", "link", "exam", "room", "mst",
             "what", "which", "where", "how", "why", "when", "who", "are", "please",
-            "can", "you", "generate", "need", "want"
+            "can", "you", "generate", "need", "want", "export", "eligible",
+            "ineligible", "not", "list", "students",
         }
         candidates = [
             t for t in roll_tokens
@@ -526,14 +809,29 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
         matched_student = None
         for cand in candidates:
             # Exact match
-            matched_student = db.query(models.Student).filter(models.Student.roll_number.ilike(cand)).first()
+            matched_student = (
+                db.query(models.Student)
+                .filter(models.Student.roll_number.ilike(cand), models.Student.active.is_(True))
+                .first()
+            )
             if not matched_student:
                 # Partial match (e.g. '241001' matching '0827CI241001' or '231006')
-                matched_student = db.query(models.Student).filter(models.Student.roll_number.ilike(f"%{cand}%")).first()
+                matched_student = (
+                    db.query(models.Student)
+                    .filter(models.Student.roll_number.ilike(f"%{cand}%"), models.Student.active.is_(True))
+                    .first()
+                )
             if matched_student:
                 break
 
         if matched_student:
+            if scope_class_names is not None:
+                stu_cls = db.query(models.Class.name).filter(models.Class.id == matched_student.class_id).scalar()
+                if not stu_cls or stu_cls not in scope_class_names:
+                    return {
+                        "type": "answer",
+                        "content": "Access denied: That student record is outside your assigned academic scope.",
+                    }
             return {
                 "type": "pdf_link",
                 "content": f"/pdf/student/{matched_student.roll_number}",
@@ -542,19 +840,15 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
 
         # 2. Look for exam + room for seating chart PDF
         if "seating" in msg_lower or ("room" in msg_lower and ("exam" in msg_lower or "mst" in msg_lower or "chart" in msg_lower)):
-            rooms = db.query(models.Room).all()
+            rooms = db.query(models.Room).filter(models.Room.active.is_(True)).all()
             matched_room = None
             for r in rooms:
                 if r.room_number and r.room_number.lower() in msg_lower:
                     matched_room = r
                     break
 
-            exams = db.query(models.MstExam).all()
-            matched_exam = None
-            for e in exams:
-                if e.label and (e.label.lower() in msg_lower or e.label.lower().replace("-", " ") in msg_lower):
-                    matched_exam = e
-                    break
+            exams = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).all()
+            matched_exam = _match_exam_from_message(msg_lower, exams)
 
             if matched_room and matched_exam:
                 return {
@@ -563,17 +857,59 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
                     "message": f"Here is the seating chart PDF link for **{matched_exam.label}** in **Room {matched_room.room_number}**.",
                 }
             elif matched_exam and not matched_room:
+                active_rooms_str = ", ".join(r.room_number for r in sorted(rooms, key=lambda x: x.room_number)) or "configured rooms"
                 return {
                     "type": "answer",
                     "content": (
                         f"### 📄 Seating Chart PDF Request\n\n"
                         f"Please specify an exam room for **{matched_exam.label}**.\n\n"
-                        f"Active classrooms: **335, 336, 346, 347, 348, 349**\n\n"
+                        f"Active classrooms: **{active_rooms_str}**\n\n"
                         f"*Example: 'Seating PDF for {matched_exam.label} in Room 335'*"
                     )
                 }
 
-        # 3. If roll candidate was provided (or explicit roll/seating requested)
+        # 3. Eligibility list PDF (MST-1 / MST-2 / eligible / not eligible / borderline)
+        if any(k in msg_lower for k in ["eligib", "ineligib", "borderline"]):
+            exams = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).order_by(models.MstExam.id.asc()).all()
+            matched_exam = _match_exam_from_message(msg_lower, exams)
+            if not matched_exam and exams:
+                matched_exam = exams[0]
+            if matched_exam:
+                if any(k in msg_lower for k in ["not eligib", "ineligib", "detained", "shortage"]):
+                    filter_val = "not_eligible"
+                    filter_label = "Not Eligible Students"
+                elif "borderline" in msg_lower:
+                    filter_val = "borderline"
+                    filter_label = "Borderline Students"
+                else:
+                    filter_val = "eligible"
+                    filter_label = "Eligible Students"
+                return {
+                    "type": "pdf_link",
+                    "content": f"/pdf/eligibility/{matched_exam.id}?filter={filter_val}",
+                    "message": f"Here is the **{filter_label}** PDF report for **{matched_exam.label}**.",
+                }
+
+        # 4. Duty roster PDF
+        if any(k in msg_lower for k in ["duty", "duties", "invigilat"]):
+            exams = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).order_by(models.MstExam.id.asc()).all()
+            matched_exam = _match_exam_from_message(msg_lower, exams) or (exams[0] if exams else None)
+            if matched_exam:
+                return {
+                    "type": "pdf_link",
+                    "content": f"/pdf/duties/{matched_exam.id}",
+                    "message": f"Here is the invigilation duty roster PDF for **{matched_exam.label}**.",
+                }
+
+        # 5. VT / Follow-up PDF
+        if any(k in msg_lower for k in ["vt", "remedial", "follow-up", "follow up"]):
+            return {
+                "type": "pdf_link",
+                "content": "/follow-up/export-pdf",
+                "message": "Here is the VT / Remedial Follow-up PDF report.",
+            }
+
+        # 6. If roll candidate was provided (or explicit roll/seating requested)
         if candidates or "roll" in msg_lower:
             cand_str = candidates[0] if candidates else "specified"
             return {
@@ -581,21 +917,32 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
                 "content": (
                     f"### 🔍 Student Record Not Found\n\n"
                     f"Could not find any student matching roll number **'{cand_str}'** in the database.\n\n"
-                    f"Active student roll numbers in the portal follow the format:\n"
-                    f"- **Year 2 (CI-1)**: `0827CI241001` to `0827CI241071` (e.g., *'PDF for roll 241001'*)\n"
-                    f"- **Year 3**: `0827CI231006`\n\n"
                     f"Please check the roll number and try again."
                 )
             }
         # Generic PDF question without a roll number or room falls through to Q&A path
 
     # ── Missing Class Attendance Guard ────────────────────────────────────────
-    classes_with_students = [
-        r[0] for r in db.execute(
-            text("SELECT DISTINCT c.name FROM students s JOIN classes c ON c.id = s.class_id WHERE s.active = 1")
-        ).fetchall()
-    ]
-    all_classes = [c.name for c in db.query(models.Class).all()]
+    try:
+        classes_with_students = [
+            r[0] for r in (
+                db.query(models.Class.name)
+                .join(models.Student, models.Student.class_id == models.Class.id)
+                .filter(models.Student.active.is_(True), models.Class.active.is_(True))
+                .distinct()
+                .all()
+            )
+        ]
+        all_classes = [
+            c.name for c in (
+                db.query(models.Class)
+                .filter(models.Class.active.is_(True))
+                .all()
+            )
+        ]
+    except Exception:
+        classes_with_students = []
+        all_classes = []
     target_class = None
     for cname in all_classes:
         digits = re.findall(r"\d+", cname)
@@ -658,13 +1005,112 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
             return {"type": "error", "content": "AI read-only database connection is unavailable."}
 
     try:
+        app_env = os.environ.get("APP_ENV", "").strip().lower()
+        is_dev_env = app_env in ("development", "dev", "test", "testing")
+        raw_freeform = os.environ.get("ENABLE_FREEFORM_SQL_READ", "false").strip().lower() in ("true", "1", "yes")
+        enable_freeform = raw_freeform and is_dev_env
+
+        if not enable_freeform:
+            try:
+                raw_json = await _llm_chat(STRUCTURED_READ_PROMPT, message)
+                raw_json = re.sub(r"```[a-z]*\n?", "", raw_json).strip()
+                op_json = json.loads(raw_json)
+                if not isinstance(op_json, dict):
+                    raise ValueError("Structured output must be a JSON object.")
+
+                op_name = op_json.get("operation")
+                op_args = op_json.get("arguments", {})
+
+                if op_name == "unsupported" or op_name not in STRUCTURED_REPORTING_OPS:
+                    return {
+                        "type": "answer",
+                        "content": "I could not map your query to a supported reporting operation. Please specify a class, exam label, or roll number.",
+                    }
+
+                op_res = execute_structured_reporting_op(
+                    op_name=op_name,
+                    args=op_args if isinstance(op_args, dict) else {},
+                    read_db=reader_session,
+                    current_user=current_user,
+                    scope_class_names=scope_class_names,
+                    user_faculty_name=user_faculty_name,
+                )
+
+                payload_str = _aggregate_for_cloud(op_res["data"]) if _is_cloud_allowed() else str(op_res["data"])
+                try:
+                    formatted = await _llm_chat(
+                        FORMAT_SYSTEM_PROMPT,
+                        f"Question: {message}\nQuery result: {payload_str}",
+                        temperature=0.3,
+                    )
+                except (ConnectionError, RuntimeError):
+                    formatted = f"Retrieved **{op_res['count']}** matching record(s) from `{op_res['view']}`."
+                return {
+                    "type": "answer",
+                    "content": formatted,
+                    "structured_op": op_res,
+                }
+            except (ConnectionError, RuntimeError):
+                return _heuristic_answer(
+                    message,
+                    reader_session,
+                    current_user=current_user,
+                    scope_class_names=scope_class_names,
+                )
+            except (json.JSONDecodeError, ValueError) as e:
+                return {"type": "error", "content": f"Structured reporting classification failed: {e}"}
+
+        # ── Dev/Test Free-Form Path: Text-to-SQL + CTE Scope Injection ────────
         sql_raw = await _llm_chat(READ_SYSTEM_PROMPT, message)
         sql = _validate_read_sql(sql_raw)
 
+        is_pg = _is_pg_session(reader_session)
+        query_params = {}
+        if scope_class_names is not None and not is_pg:
+            if scope_class_names:
+                param_names = []
+                for idx, cname in enumerate(sorted(scope_class_names)):
+                    pkey = f"scope_cls_{idx}"
+                    query_params[pkey] = cname
+                    param_names.append(f":{pkey}")
+                where_class_clause = f"WHERE class_name IN ({', '.join(param_names)})"
+            else:
+                where_class_clause = "WHERE 1=0"
+
+            if user_faculty_name:
+                query_params["user_fac_name"] = user_faculty_name
+                where_fac_clause = "WHERE LOWER(faculty_name) = LOWER(:user_fac_name)"
+            else:
+                where_fac_clause = ""
+
+            cte_prefix = (
+                "WITH\n"
+                f"ai_eligibility_summary AS (SELECT * FROM main.ai_eligibility_summary {where_class_clause}),\n"
+                f"ai_attendance_summary AS (SELECT * FROM main.ai_attendance_summary {where_class_clause}),\n"
+                f"ai_vt_candidates AS (SELECT * FROM main.ai_vt_candidates {where_class_clause}),\n"
+                f"v_vt_follow_up_status AS (SELECT * FROM main.v_vt_follow_up_status {where_class_clause}),\n"
+                f"ai_duty_roster AS (SELECT * FROM main.ai_duty_roster {where_fac_clause})\n"
+            )
+            final_sql = f"{cte_prefix}\n{sql}"
+        else:
+            final_sql = sql
+
         try:
-            rows = reader_session.execute(text(sql)).fetchall()
-        except Exception:
+            if is_pg:
+                try:
+                    _inject_pg_identity_context(reader_session, current_user)
+                except RuntimeError:
+                    return {"type": "error", "content": "AI read-only security context is not configured."}
+            rows = reader_session.execute(text(final_sql), query_params).fetchall()
+        except Exception as exc:
+            logger.warning("AI read SQL failed: %s", exc)
             return {"type": "error", "content": "AI read query rejected or failed on read-only connection."}
+        finally:
+            if is_pg:
+                try:
+                    reader_session.rollback()
+                except Exception:
+                    pass
 
         dict_rows = [dict(r._mapping) for r in rows]
 
@@ -685,7 +1131,12 @@ async def handle_ai_message(message: str, db: Session, read_db: Optional[Session
         return {"type": "error", "content": f"Query rejected: {e}"}
     except Exception:
         # LLM unreachable — answer using local read-only query engine (never primary write session)
-        return _heuristic_answer(message, reader_session)
+        return _heuristic_answer(
+            message,
+            reader_session,
+            current_user=current_user,
+            scope_class_names=scope_class_names,
+        )
     finally:
         if owns_reader and reader_session is not None:
             reader_session.close()
@@ -747,11 +1198,16 @@ def _fallback_write_intent(message: str, db: Session) -> dict | None:
     return None
 
 
-def _heuristic_answer(message: str, db: Session) -> dict:
-    """Accurately answers queries directly from the database views with clear distinction of year, class, and exam."""
+def _heuristic_answer(
+    message: str,
+    db: Session,
+    current_user: Optional[models.User] = None,
+    scope_class_names: Optional[set] = None,
+) -> dict:
+    """Accurately answers queries directly from the approved AI views without leaking schema internals."""
     msg = message.lower().strip()
 
-    # 1. Parse Year
+    # 1. Parse Year (matched against class_name markers, since 006 views expose class_name)
     target_year = None
     if any(w in msg for w in ["3rd year", "year 3", "yr 3", "3rd yr", "sem 5", "sem v", "semester 5", "semester v"]):
         target_year = 3
@@ -760,72 +1216,102 @@ def _heuristic_answer(message: str, db: Session) -> dict:
 
     # 2. Parse Exam (MST-1 vs MST-2)
     target_exam = None
-    if any(w in msg for w in ["mst 2", "mst-2", "mst2", "second mst"]):
-        target_exam = "MST-2"
-    elif any(w in msg for w in ["mst 1", "mst-1", "mst1", "first mst"]):
+    has_mst1 = any(w in msg for w in ["mst 1", "mst-1", "mst1", "first mst"])
+    has_mst2 = any(w in msg for w in ["mst 2", "mst-2", "mst2", "second mst"])
+    if has_mst1 and not has_mst2:
         target_exam = "MST-1"
+    elif has_mst2 and not has_mst1:
+        target_exam = "MST-2"
 
     conn = db
-    if True:
-        classes_with_data = [
-            r[0] for r in conn.execute(
-                text("SELECT DISTINCT c.name FROM students s JOIN classes c ON c.id = s.class_id WHERE s.active = 1")
-            ).fetchall()
-        ]
-        all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes")).fetchall()]
+    is_pg = _is_pg_session(conn)
+    if is_pg:
+        try:
+            _inject_pg_identity_context(conn, current_user)
+        except RuntimeError:
+            return {"type": "error", "content": "AI read-only security context is not configured."}
 
-        # 3. Parse Class
-        target_class = None
-        if target_year == 3:
-            if any(w in msg for w in ["cyber", "cy"]):
-                target_class = "CY (Yr 3)"
-            elif any(w in msg for w in ["ci 2", "ci-2", "csit 2", "csit-2", "ci2", "csit2"]):
-                target_class = "CI-2 (Yr 3)"
-            elif any(w in msg for w in ["ci 1", "ci-1", "csit 1", "csit-1", "ci1", "csit1"]):
-                target_class = "CI-1 (Yr 3)"
+    try:
+        try:
+            classes_with_data = [
+                r[0] for r in conn.execute(
+                    text("SELECT DISTINCT class_name FROM ai_attendance_summary WHERE class_name IS NOT NULL ORDER BY class_name")
+                ).fetchall()
+            ]
+        except Exception:
+            if is_pg:
+                conn.rollback()
+                _inject_pg_identity_context(conn, current_user)
+            classes_with_data = []
+
+        if not is_pg:
+            all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes WHERE active IS TRUE ORDER BY name")).fetchall()]
         else:
-            if any(w in msg for w in ["cyber", "cy"]):
-                target_class = "CY"
-            elif any(w in msg for w in ["ci 2", "ci-2", "csit 2", "csit-2", "ci2", "csit2"]):
-                target_class = "CI-2"
-            elif any(w in msg for w in ["ci 1", "ci-1", "csit 1", "csit-1", "ci1", "csit1"]):
-                target_class = "CI-1"
+            all_classes_in_db = [r[0] for r in conn.execute(text("SELECT name FROM classes ORDER BY name")).fetchall()]
+        if scope_class_names is not None:
+            classes_with_data = [c for c in classes_with_data if c in scope_class_names]
+            all_classes_in_db = [c for c in all_classes_in_db if c in scope_class_names]
+
+        # 3. Resolve Target Class dynamically from DB class names
+        target_class = None
+        for cname in all_classes_in_db:
+            cl = cname.lower()
+            is_yr3_name = any(tok in cl for tok in ["yr 3", "yr3", "sem 5", "sem v", "v "])
+            if target_year == 3 and not is_yr3_name and any(any(tok in c.lower() for tok in ["yr 3", "yr3", "sem 5"]) for c in all_classes_in_db):
+                continue
+            digits = re.findall(r"\d+", cl)
+            syns = [cl, cl.replace("-", " "), cl.replace("-", "")]
+            if digits:
+                num = digits[0]
+                syns.extend([f"ci {num}", f"ci-{num}", f"ci{num}", f"csit {num}", f"csit-{num}", f"csit{num}"])
+            if "cy" in cl or "cyber" in cl:
+                syns.extend(["cyber", "cy"])
+            if any(re.search(rf"\b{re.escape(s)}\b", msg) for s in syns):
+                target_class = cname
+                break
 
         # Missing class attendance guard
-        if target_class and target_class not in classes_with_data and not any(w in msg for w in ["timetable", "schedule", "room", "venue", "class"]):
+        if target_class and classes_with_data and target_class not in classes_with_data and not any(w in msg for w in ["timetable", "schedule", "room", "venue", "class"]):
             classes_list_str = ", ".join(f"**{c}**" for c in classes_with_data) if classes_with_data else "None"
-            yr_str = f" ({target_year}rd Year)" if target_year == 3 else f" ({target_year}nd Year)" if target_year else ""
             return {
                 "type": "answer",
                 "content": (
-                    f"### ⚠️ No Attendance Data Uploaded for {target_class}{yr_str}\n\n"
+                    f"### ⚠️ No Attendance Data Uploaded for {target_class}\n\n"
                     f"You requested data for **{target_class}**, but student attendance records have **not been uploaded** for {target_class} yet.\n\n"
                     f"- **Classes currently in database with uploaded attendance**: {classes_list_str}\n"
-                    f"- **Timetable Data**: Timetable entries are active in the **[Timetable](/timetable)** section.\n\n"
+                    f"- **Timetable Data**: Check active schedules in the **[Timetable](/timetable)** section.\n\n"
                     f"Please upload the {target_class} Excel attendance sheet on the **[Upload Attendance](/attendance/upload)** page first."
                 )
             }
 
         # ── Handler 1: Classrooms / Exam Venues / Capacity / Desks ──────────
         if any(w in msg for w in ["room", "rooms", "classroom", "classrooms", "hall", "halls", "venue", "venues", "capacity", "desk", "desks", "bench", "benches"]):
-            rooms = conn.execute(text("SELECT room_number, capacity FROM rooms ORDER BY room_number")).fetchall()
-            table_lines = ["| Classroom | Capacity | Desk Layout & Seating |", "| :--- | :--- | :--- |"]
-            total_cap = 0
-            for r in rooms:
-                rn = r[0]
-                cap = r[1]
-                total_cap += cap
-                desks = cap // 2
-                table_lines.append(f"| **Room {rn}** | {cap} students | {desks} desks · 2 students per desk (Left / Right) |")
+            if not is_pg:
+                try:
+                    rooms = conn.execute(text("SELECT room_number, capacity FROM rooms WHERE active IS TRUE ORDER BY room_number")).fetchall()
+                except Exception:
+                    rooms = conn.execute(text("SELECT room_number, capacity FROM rooms ORDER BY room_number")).fetchall()
+                table_lines = ["| Classroom | Capacity | Desk Layout & Seating |", "| :--- | :--- | :--- |"]
+                total_cap = 0
+                for r in rooms:
+                    rn = r[0]
+                    cap = r[1] or 0
+                    total_cap += cap
+                    desks = cap // 2
+                    table_lines.append(f"| **Room {rn}** | {cap} students | {desks} desks · 2 students per desk |")
+                summary_line = f"- **Total Seating Capacity**: **{total_cap} students** across {len(rooms)} classrooms."
+            else:
+                rooms = conn.execute(text("SELECT room_number FROM rooms ORDER BY room_number")).fetchall()
+                table_lines = ["| Classroom |", "| :--- |"]
+                for r in rooms:
+                    table_lines.append(f"| **Room {r[0]}** |")
+                summary_line = f"- **Configured Classrooms**: **{len(rooms)}** rooms active in the database."
             return {
                 "type": "answer",
                 "content": (
-                    f"### Configured Examination Classrooms & Seating Capacity\n\n"
-                    f"The portal is strictly configured with the **6 actual lecture classrooms**:\n\n" +
+                    f"### Configured Examination Classrooms\n\n" +
                     "\n".join(table_lines) +
-                    f"\n\n- **Total Seating Capacity**: **{total_cap} students** ({len(rooms)} classrooms × 80 seats)\n"
-                    f"- **Desk Arrangement**: Two students per desk (B1 roll on left, B2 roll on right) to prevent neighboring roll copying.\n"
-                    f"- **Obsolete Venues**: All non-lecture rooms (e.g., labs 340–345, 350, 353) have been removed from the exam pool."
+                    f"\n\n{summary_line}"
                 )
             }
 
@@ -836,13 +1322,10 @@ def _heuristic_answer(message: str, db: Session) -> dict:
                 "content": (
                     "### How the Faculty Invigilation Scheduler Operates\n\n"
                     "The Faculty Duty Scheduler prevents timetable clashes and balances invigilation loads:\n\n"
-                    "1. **Mandatory Exam Constraints**: Every scheduled exam requires a **Scheduled Date** and **Time Slot** (e.g. `09:30-12:30` or `10:30-12:10`).\n"
-                    "2. **Timetable Cross-Referencing**: When you schedule an exam, the engine cross-references each professor's weekly teaching timetable during that exact time window.\n"
-                    "3. **Faculty Status Categorization**:\n"
-                    "   - 🟢 **Free / Available**: Faculty with no scheduled classes in that slot (eligible for invigilation).\n"
-                    "   - 🔴 **Teaching / Busy**: Faculty actively teaching Year 2 or Year 3 classes (cannot be assigned to prevent class disruption).\n"
-                    "   - ⚪ **Exempt**: HODs and senior leadership exempt from regular invigilation duties.\n"
-                    "4. **Automated Proposal**: Clicking **Generate Proposal** automatically assigns free faculty to exam rooms while ensuring equal duty counts across the semester."
+                    "1. **Mandatory Exam Constraints**: Every scheduled exam requires a **Scheduled Date** and **Time Slot**.\n"
+                    "2. **Timetable Cross-Referencing**: The engine checks each faculty member's weekly teaching timetable during the exam window.\n"
+                    "3. **Minimum Coverage**: At least **2 invigilators per active room** are proposed from free faculty.\n"
+                    "4. **Exemptions**: Leadership faculty marked exempt (`SHB`, `PG`, `VK`) cannot be assigned invigilation duties."
                 )
             }
 
@@ -852,85 +1335,77 @@ def _heuristic_answer(message: str, db: Session) -> dict:
                 "type": "answer",
                 "content": (
                     "### Vocational Training (VT) / Remedial Exam Policy\n\n"
-                    "The VT rule engine operates under strict department guidelines:\n\n"
-                    "1. **Compulsory VT Rule**: A student is flagged for **Compulsory VT** *only* if they are **Absent in both MST-1 and MST-2**.\n"
-                    "2. **Clearing Criteria**: If a student appeared and gave either MST-1 or MST-2, they have fulfilled the exam requirement and are **Not Required** for VT.\n"
-                    "3. **Exemptions & Overrides**: Authorized medical leaves or official departmental excuses can be marked as **Excused** with coordinator sign-off.\n"
-                    "4. **Roll-Call Dependent**: VT status updates automatically in real-time as invigilators submit MST attendance on the **[Roll Call](/mst-rollcall)** page."
+                    "1. **Compulsory VT Rule**: A student is flagged for **Compulsory VT** *only* after being marked **Absent in both MST-1 and MST-2**.\n"
+                    "2. **Clearing Criteria**: Appearing in either MST-1 or MST-2 marks VT as **Not Required**.\n"
+                    "3. **Completion Gate**: Final compulsory VT decisions depend on both MST-1 and MST-2 roll calls being recorded."
                 )
             }
 
         # ── Handler 4: Free Faculty / Teaching Clashes / Exemptions ───────────
         if any(w in msg for w in ["free faculty", "free teacher", "free teachers", "teachers are free", "faculty are free", "available faculty", "who is free", "duty free", "free prof", "teaching clash", "exempt", "who is teaching", "teachers free", "faculty free"]) or ("free" in msg and any(k in msg for k in ["teacher", "faculty", "prof", "staff", "who"])):
-            fac_rows = conn.execute(text("SELECT id, name, abbreviation, exempt_from_duty, exempt_reason FROM faculty ORDER BY name")).fetchall()
-            exempt_list = [f"{r[1]} ({r[2]})" for r in fac_rows if r[3]]
-
-            clash_rows = conn.execute(
-                text("""
-                    SELECT ft.day_of_week, ft.period_start, ft.period_end, ft.subject_code,
-                           c.name AS class_name, ft.year, f.name AS faculty_name, f.abbreviation
-                    FROM faculty_timetable ft
-                    JOIN faculty f ON f.id = ft.faculty_id
-                    JOIN classes c ON c.id = ft.class_id
-                    ORDER BY ft.day_of_week, ft.period_start
-                    LIMIT 15
-                """)
+            fac_rows = conn.execute(text("SELECT id, name FROM faculty ORDER BY name")).fetchall()
+            roster_rows = conn.execute(
+                text("SELECT mst_label, exam_date, room_number, faculty_name, duty_status FROM ai_duty_roster ORDER BY exam_date DESC LIMIT 15")
             ).fetchall()
 
-            table_lines = ["| Faculty | Class & Year | Day | Time Slot | Subject |", "| :--- | :--- | :--- | :--- | :--- |"]
-            for r in clash_rows:
+            table_lines = ["| Exam | Date | Room | Faculty | Status |", "| :--- | :--- | :--- | :--- | :--- |"]
+            for r in roster_rows:
                 m = dict(r._mapping)
-                table_lines.append(f"| **{m['faculty_name']}** ({m.get('abbreviation') or ''}) | {m['class_name']} (Yr {m['year']}) | {m['day_of_week']} | {m['period_start']}-{m['period_end']} | {m['subject_code']} |")
+                table_lines.append(f"| {m['mst_label']} | {m.get('exam_date') or 'Scheduled'} | **{m['room_number']}** | {m.get('faculty_name') or 'Unassigned'} | {m['duty_status']} |")
 
+            roster_md = "\n".join(table_lines) if roster_rows else "*No duties assigned yet — use the **Duty Scheduler** page to generate a proposal.*"
             return {
                 "type": "answer",
                 "content": (
-                    f"### Faculty Availability & Clash Overview\n\n"
-                    f"- **Total Faculty Members**: **{len(fac_rows)}**\n"
-                    f"- **Exempt Leadership** (Not assigned exam duties): {', '.join(f'**{e}**' for e in exempt_list)}\n\n"
-                    f"**Teaching Clashes Monitored by System**:\n"
-                    f"EduDuty cross-references active lecture periods to prevent assigning busy faculty during exam slots:\n\n" +
-                    "\n".join(table_lines) +
-                    f"\n\n*View and filter real-time availability on the **[Timetable](/timetable)** and **[Duty Scheduler](/duties)** pages.*"
+                    f"### Faculty Availability & Duty Overview\n\n"
+                    f"- **Faculty Profiles**: **{len(fac_rows)}**\n"
+                    f"- **Exempt Leadership**: Dr. Praveen Gupta, Dr. Vandana Kate, Dr. Shilpa Bhalerao are exempt from invigilation.\n\n"
+                    f"**Recent Invigilation Roster**:\n\n"
+                    f"{roster_md}\n\n"
+                    f"*Check period-by-period availability on the **[Timetable](/timetable)** and **[Duty Scheduler](/duties)** pages.*"
                 )
             }
 
-        # ── Handler 5: Specific Student Roll Number or Name Lookup ────────────
-        roll_match = re.search(r"\b([0-9]{4}[A-Za-z0-9_-]+|[0-9]{3,})\b", message)
+        # ── Handler 5: Specific Student Roll Number Lookup ────────────────────
+        roll_match = re.search(r"\b([0-9]{4}[A-Za-z0-9_-]+|[0-9]{4,})\b", message)
         if roll_match and not any(k in msg for k in ["mst-1", "mst-2", "mst1", "mst2", "room", "class"]):
             roll = roll_match.group(1)
             row = conn.execute(
-                text("SELECT * FROM ai_attendance_summary WHERE roll_number LIKE :r"),
+                text("SELECT class_name, mst_label, roll_number, student_name, overall_pct, lowest_subject_pct FROM ai_attendance_summary WHERE roll_number LIKE :r"),
                 {"r": f"%{roll}%"}
             ).fetchone()
             if row:
                 m = dict(row._mapping)
                 elig_rows = conn.execute(
-                    text("SELECT me.mst_exam_id, me.status, me.override, me.override_reason, e.label FROM mst_eligibility me JOIN students s ON s.id = me.student_id LEFT JOIN mst_exams e ON e.id = me.mst_exam_id WHERE s.roll_number = :r"),
-                    {"r": m['roll_number']}
+                    text("""
+                        SELECT e.label, me.status
+                        FROM mst_eligibility me
+                        JOIN students s ON s.id = me.student_id
+                        LEFT JOIN mst_exams e ON e.id = me.mst_exam_id
+                        WHERE s.roll_number = :r
+                        ORDER BY e.id
+                    """),
+                    {"r": m["roll_number"]}
                 ).fetchall()
-                elig_status_str = ", ".join(f"{r[4] or 'Exam'}: **{r[1]}**" + (" (Overridden)" if r[2] else "") for r in elig_rows) if elig_rows else "Evaluated"
-                yr_val = m.get('class_year', 2)
+                elig_status_str = ", ".join(f"{r[0] or 'Exam'}: **{r[1]}**" for r in elig_rows) if elig_rows else "Evaluated"
                 return {
                     "type": "answer",
                     "content": (
                         f"### Student Record: {m.get('student_name')} (`{m.get('roll_number')}`)\n\n"
-                        f"- **Class & Year**: {m.get('class_name')} · Year {yr_val}\n"
-                        f"- **Overall Attendance**: **{m.get('overall_pct', 0):.1f}%**\n"
-                        f"- **Lowest Subject Attendance**: **{m.get('lowest_subject_pct', 0):.1f}%**\n"
+                        f"- **Class**: {m.get('class_name')}\n"
+                        f"- **Overall Attendance**: **{float(m.get('overall_pct') or 0):.1f}%**\n"
+                        f"- **Lowest Subject Attendance**: **{float(m.get('lowest_subject_pct') or 0):.1f}%**\n"
                         f"- **MST Eligibility**: {elig_status_str}\n\n"
-                        f"👉 [Download PDF Report](/pdf/student/{m['roll_number']})"
+                        f"[Download Student PDF Report](/pdf/student/{m['roll_number']})"
                     )
                 }
-            elif len(roll) >= 4:
-                return {
-                    "type": "answer",
-                    "content": (
-                        f"### Student Record Not Found\n\n"
-                        f"No student matching roll number **'{roll}'** was found in the database.\n"
-                        f"Active rolls in CI-1: `0827CI241001` to `0827CI241071` (Year 2) and `0827CI231006` (Year 3)."
-                    )
-                }
+            return {
+                "type": "answer",
+                "content": (
+                    f"### Student Record Not Found\n\n"
+                    f"No student matching roll number **'{roll}'** was found in the database."
+                )
+            }
 
         # ── Handler 6: Borderline Attendance Queries ──────────────────────────
         if "borderline" in msg or "border line" in msg:
@@ -939,41 +1414,30 @@ def _heuristic_answer(message: str, db: Session) -> dict:
             if target_class:
                 conds.append("class_name = :cls")
                 params["cls"] = target_class
-            if target_year:
-                conds.append("class_year = :yr")
-                params["yr"] = target_year
             if target_exam:
                 conds.append("mst_label = :exam")
                 params["exam"] = target_exam
 
             where_str = " WHERE " + " AND ".join(conds)
             rows = conn.execute(
-                text(f"SELECT roll_number, student_name, class_name, class_year, mst_label, overall_pct FROM ai_attendance_summary{where_str} ORDER BY overall_pct ASC LIMIT 30"),
+                text(f"SELECT roll_number, student_name, class_name, mst_label, overall_pct FROM ai_attendance_summary{where_str} ORDER BY overall_pct ASC LIMIT 30"),
                 params
             ).fetchall()
 
             if rows:
-                table_lines = ["| Roll Number | Student Name | Class | Year | Exam | Attendance |", "| :--- | :--- | :--- | :--- | :--- | :--- |"]
+                table_lines = ["| Roll Number | Student Name | Class | Exam | Attendance |", "| :--- | :--- | :--- | :--- | :--- |"]
                 for r in rows:
                     m = dict(r._mapping)
-                    table_lines.append(f"| `{m['roll_number']}` | {m['student_name']} | {m['class_name']} | Yr {m['class_year']} | {m.get('mst_label') or 'MST-1'} | **{m['overall_pct']:.1f}%** |")
-                sub_title_parts = []
-                if target_class: sub_title_parts.append(target_class)
-                if target_year: sub_title_parts.append(f"Year {target_year}")
-                if target_exam: sub_title_parts.append(target_exam)
-                sub_title = f" ({', '.join(sub_title_parts)})" if sub_title_parts else ""
-                content = (
-                    f"### Borderline Students (45% - 49.9% Attendance){sub_title}\n\n"
-                    f"Found **{len(rows)}** borderline candidates requiring departmental review:\n\n" +
-                    "\n".join(table_lines)
-                )
-                return {"type": "answer", "content": content}
-            desc_parts = []
-            if target_class: desc_parts.append(f"for {target_class}")
-            if target_year: desc_parts.append(f"in Year {target_year}")
-            if target_exam: desc_parts.append(f"for {target_exam}")
-            desc = " " + " ".join(desc_parts) if desc_parts else ""
-            return {"type": "answer", "content": f"No borderline students found with attendance between 45% and 50%{desc}."}
+                    table_lines.append(f"| `{m['roll_number']}` | {m['student_name']} | {m['class_name']} | {m.get('mst_label') or '-'} | **{float(m['overall_pct']):.1f}%** |")
+                return {
+                    "type": "answer",
+                    "content": (
+                        f"### Borderline Students\n\n"
+                        f"Found **{len(rows)}** borderline candidates requiring departmental review:\n\n" +
+                        "\n".join(table_lines)
+                    )
+                }
+            return {"type": "answer", "content": "No borderline students found matching the selected filters."}
 
         # ── Handler 7: VT Candidates / Remedial Follow-up ─────────────────────
         if any(w in msg for w in ["vt", "remedial", "follow-up", "follow up", "candidate"]):
@@ -982,12 +1446,8 @@ def _heuristic_answer(message: str, db: Session) -> dict:
             if target_class:
                 conds.append("class_name = :cls")
                 params["cls"] = target_class
-            if target_year:
-                conds.append("class_year = :yr")
-                params["yr"] = target_year
 
             where_str = (" WHERE " + " AND ".join(conds)) if conds else ""
-
             total_evaluated = conn.execute(
                 text(f"SELECT COUNT(*) FROM v_vt_follow_up_status{where_str}"), params
             ).scalar() or 0
@@ -1004,36 +1464,32 @@ def _heuristic_answer(message: str, db: Session) -> dict:
             completed = counts.get("completed", 0)
 
             action_conds = ["final_status IN ('compulsory', 'under_review', 'excused')"]
-            if target_class: action_conds.append("class_name = :cls")
-            if target_year: action_conds.append("class_year = :yr")
+            if target_class:
+                action_conds.append("class_name = :cls")
             action_where = " WHERE " + " AND ".join(action_conds)
 
             action_rows = conn.execute(
-                text(f"SELECT roll_number, student_name, class_name, class_year, mst_1_label, mst_2_label, final_status, override_reason FROM v_vt_follow_up_status{action_where} ORDER BY CASE WHEN final_status = 'compulsory' THEN 1 WHEN final_status = 'excused' THEN 2 ELSE 3 END, roll_number ASC LIMIT 30"),
+                text(f"SELECT roll_number, student_name, class_name, mst_1_label, mst_2_label, final_status, override_reason FROM v_vt_follow_up_status{action_where} ORDER BY CASE WHEN final_status = 'compulsory' THEN 1 WHEN final_status = 'excused' THEN 2 ELSE 3 END, roll_number ASC LIMIT 30"),
                 params
             ).fetchall()
 
             table_section = ""
             if action_rows:
-                table_lines = ["| Roll Number | Student Name | Class | Year | VT Status | Reason / Notes |", "| :--- | :--- | :--- | :--- | :--- | :--- |"]
+                table_lines = ["| Roll Number | Student Name | Class | VT Status | Reason / Notes |", "| :--- | :--- | :--- | :--- | :--- |"]
                 for r in action_rows:
                     m = dict(r._mapping)
                     badge_status = f"**{m['final_status'].upper()}**" if m['final_status'] == 'compulsory' else m['final_status']
-                    table_lines.append(f"| `{m['roll_number']}` | {m['student_name']} | {m['class_name']} | Yr {m['class_year']} | {badge_status} | {m.get('override_reason') or 'Absent in both MST-1 & MST-2'} |")
+                    table_lines.append(f"| `{m['roll_number']}` | {m['student_name']} | {m['class_name']} | {badge_status} | {m.get('override_reason') or 'Absent in both MST-1 & MST-2'} |")
                 table_section = "\n\n### Students Flagged for Follow-Up Action\n" + "\n".join(table_lines)
             elif compulsory == 0:
                 table_section = f"\n\n*Zero students are currently flagged as compulsory for VT follow-up. All {total_evaluated} evaluated students have cleared MST or are excused.*"
 
-            title_parts = []
-            if target_class: title_parts.append(target_class)
-            if target_year: title_parts.append(f"Year {target_year}")
-            title_suffix = f" ({', '.join(title_parts)})" if title_parts else ""
-
+            title_suffix = f" ({target_class})" if target_class else ""
             content = (
                 f"### Vocational Training (VT) / Follow-up Status Overview{title_suffix}\n\n"
                 f"- **Rule Engine**: Students absent in **both MST-1 and MST-2** are flagged for compulsory remedial VT.\n"
                 f"- **Total Students Evaluated**: `{total_evaluated}`\n"
-                f"- **Compulsory Follow-Up** (Absent in both MST-1 & MST-2): `{compulsory}`\n"
+                f"- **Compulsory Follow-Up**: `{compulsory}`\n"
                 f"- **Cleared & Exempted**: `{not_required + completed}`\n"
                 f"- **Under Review**: `{under_review}`\n"
                 f"- **Excused / Approved**: `{excused}`"
@@ -1043,89 +1499,161 @@ def _heuristic_answer(message: str, db: Session) -> dict:
 
         # ── Handler 8: Duty Roster Queries ────────────────────────────────────
         if any(w in msg for w in ["duty", "duties", "invigilat", "roster"]):
+            conds = []
+            params = {}
+            if target_exam:
+                conds.append("mst_label = :exam")
+                params["exam"] = target_exam
+            where_str = (" WHERE " + " AND ".join(conds)) if conds else ""
             rows = conn.execute(
-                text("SELECT mst_label, exam_date, room_number, faculty_name, duty_status FROM ai_duty_roster ORDER BY exam_date DESC LIMIT 15")
+                text(f"SELECT mst_label, exam_date, room_number, faculty_name, duty_status FROM ai_duty_roster{where_str} ORDER BY exam_date DESC LIMIT 20"),
+                params
             ).fetchall()
             if rows:
                 table_lines = ["| Exam | Date | Room | Faculty Assigned | Duty Status |", "| :--- | :--- | :--- | :--- | :--- |"]
                 for r in rows:
                     m = dict(r._mapping)
                     table_lines.append(f"| {m['mst_label']} | {m.get('exam_date') or 'Scheduled'} | **{m['room_number']}** | {m.get('faculty_name') or 'Unassigned'} | {m['duty_status']} |")
-                content = (
-                    f"### Examination Invigilation Roster\n\n"
-                    f"Live duty assignments from the exam schedule:\n\n" +
-                    "\n".join(table_lines)
-                )
-                return {"type": "answer", "content": content}
+                return {
+                    "type": "answer",
+                    "content": "### Examination Invigilation Roster\n\n" + "\n".join(table_lines),
+                }
             return {"type": "answer", "content": "No duty assignments have been created yet. Generate them in the Duty Scheduler tab."}
 
-        # ── Handler 9: Eligibility & Attendance Counts ("How many...", "Eligible...")
-        if any(w in msg for w in ["eligib", "how many", "count", "number of", "attendance", "stats", "summary", "ineligible", "percent"]):
+        # ── Handler 9: Eligibility & MST-1 / MST-2 Queries + PDF links ────────
+        if any(w in msg for w in ["eligib", "how many", "count", "number of", "attendance", "stats", "summary", "ineligible", "not eligible", "percent", "mst-1", "mst-2", "mst 1", "mst 2", "mst1", "mst2"]):
             conds = []
             params = {}
             if target_class:
                 conds.append("class_name = :cls")
                 params["cls"] = target_class
-            if target_year:
-                conds.append("class_year = :yr")
-                params["yr"] = target_year
             if target_exam:
                 conds.append("mst_label = :exam")
                 params["exam"] = target_exam
 
             where_str = (" WHERE " + " AND ".join(conds)) if conds else ""
             rows = conn.execute(
-                text(f"SELECT class_name, class_year, mst_label, eligible_count, ineligible_count, missing_count FROM ai_eligibility_summary{where_str} ORDER BY class_year, class_name, mst_label"),
+                text(f"SELECT class_name, mst_label, eligible_count, borderline_count, ineligible_count, missing_count FROM ai_eligibility_summary{where_str} ORDER BY mst_label, class_name"),
                 params
             ).fetchall()
 
+            if not is_pg:
+                exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams WHERE active IS TRUE ORDER BY id")).fetchall()
+            else:
+                exams_in_db = conn.execute(text("SELECT id, label FROM mst_exams ORDER BY id")).fetchall()
+
             if rows:
-                total_eligible = sum(dict(r._mapping).get("eligible_count", 0) for r in rows)
-                total_ineligible = sum(dict(r._mapping).get("ineligible_count", 0) for r in rows)
-                total_missing = sum(dict(r._mapping).get("missing_count", 0) for r in rows)
-                total_students = total_eligible + total_ineligible + total_missing
+                total_eligible = sum(int(dict(r._mapping).get("eligible_count") or 0) for r in rows)
+                total_borderline = sum(int(dict(r._mapping).get("borderline_count") or 0) for r in rows)
+                total_ineligible = sum(int(dict(r._mapping).get("ineligible_count") or 0) for r in rows)
+                total_missing = sum(int(dict(r._mapping).get("missing_count") or 0) for r in rows)
+                total_students = total_eligible + total_borderline + total_ineligible + total_missing
 
                 cls_str = f" in **{target_class}**" if target_class else ""
-                exam_str = f" for **{target_exam}**" if target_exam else ""
-                direct_answer = f"There are **{total_eligible}** students eligible{cls_str}{exam_str} (out of {total_students} evaluated; {total_ineligible} are ineligible due to attendance below 45%)."
+                exam_str = f" for **{target_exam}**" if target_exam else " across configured MST exams"
+                direct_answer = (
+                    f"There are **{total_eligible}** eligible students{cls_str}{exam_str} "
+                    f"(out of {total_students} records: {total_borderline} borderline, {total_ineligible} not eligible, {total_missing} pending)."
+                )
 
-                table_lines = ["| Class | Year | Exam | Eligible (>=45%) | Ineligible (<45%) | Pending Attendance |", "| :--- | :--- | :--- | :--- | :--- | :--- |"]
+                table_lines = ["| Class | Exam | Eligible | Borderline | Not Eligible | Pending |", "| :--- | :--- | :--- | :--- | :--- | :--- |"]
                 for r in rows:
                     m = dict(r._mapping)
-                    table_lines.append(f"| **{m['class_name']}** | Yr {m['class_year']} | {m['mst_label']} | **{m['eligible_count']}** eligible | {m['ineligible_count']} ineligible | {m['missing_count']} pending |")
+                    table_lines.append(
+                        f"| **{m['class_name']}** | {m['mst_label']} | **{m.get('eligible_count', 0)}** | {m.get('borderline_count', 0)} | {m.get('ineligible_count', 0)} | {m.get('missing_count', 0)} |"
+                    )
 
-                title_parts = []
-                if target_class: title_parts.append(target_class)
-                if target_year: title_parts.append(f"Year {target_year}")
-                if target_exam: title_parts.append(target_exam)
+                # Student roster preview when user asks for eligible / not eligible / list
+                roster_section = ""
+                wants_ineligible = any(w in msg for w in ["not eligible", "ineligible"])
+                wants_eligible_list = any(w in msg for w in ["list", "show", "who", "students", "eligible", "ineligible"])
+                if wants_eligible_list:
+                    stu_conds = []
+                    if target_class:
+                        stu_conds.append("c.name = :cls")
+                    if target_exam:
+                        stu_conds.append("e.label = :exam")
+                    if wants_ineligible:
+                        stu_conds.append("LOWER(me.status) IN ('not eligible', 'ineligible')")
+                        list_title = "Not Eligible Students Preview"
+                    elif "eligible" in msg:
+                        stu_conds.append("LOWER(me.status) = 'eligible'")
+                        list_title = "Eligible Students Preview"
+                    else:
+                        list_title = ""
+
+                    if list_title:
+                        stu_where = (" WHERE " + " AND ".join(stu_conds)) if stu_conds else ""
+                        stu_rows = conn.execute(
+                            text(f"""
+                                SELECT s.roll_number, s.name AS student_name, c.name AS class_name, e.label AS mst_label, me.overall_pct, me.status
+                                FROM mst_eligibility me
+                                JOIN students s ON s.id = me.student_id
+                                JOIN classes c ON c.id = s.class_id
+                                JOIN mst_exams e ON e.id = me.mst_exam_id
+                                {stu_where}
+                                ORDER BY e.id, c.name, s.roll_number
+                                LIMIT 20
+                            """),
+                            params,
+                        ).fetchall()
+                        if stu_rows:
+                            s_lines = ["| Roll Number | Student Name | Class | Exam | Attendance | Status |", "| :--- | :--- | :--- | :--- | :--- | :--- |"]
+                            for sr in stu_rows:
+                                sm = dict(sr._mapping)
+                                s_lines.append(
+                                    f"| `{sm['roll_number']}` | {sm['student_name']} | {sm['class_name']} | {sm['mst_label']} | {float(sm['overall_pct'] or 0):.1f}% | {sm['status']} |"
+                                )
+                            roster_section = f"\n\n### {list_title}\n" + "\n".join(s_lines)
+
+                pdf_filter = "not_eligible" if wants_ineligible else "eligible"
+                pdf_label = "Not Eligible PDF" if wants_ineligible else "Eligible PDF"
+                pdf_links = []
+                for ex_id, ex_lbl in exams_in_db:
+                    if target_exam and ex_lbl != target_exam:
+                        continue
+                    pdf_links.append(f"[{ex_lbl} {pdf_label}](/pdf/eligibility/{ex_id}?filter={pdf_filter})")
+                links_line = f"\n\n**PDF Reports**: " + " · ".join(pdf_links) if pdf_links else ""
+
+                title_parts = [p for p in [target_class, target_exam] if p]
                 title_suffix = f" ({', '.join(title_parts)})" if title_parts else ""
-
                 content = (
                     f"### Examination Eligibility Summary{title_suffix}\n\n"
                     f"{direct_answer}\n\n"
-                    f"- **Total Eligible (≥45%)**: `{total_eligible}`\n"
-                    f"- **Total Ineligible (<45%)**: `{total_ineligible}`\n"
-                    f"- **Pending Attendance Records**: `{total_missing}`\n\n" +
-                    "\n".join(table_lines)
+                    f"- **Eligible**: `{total_eligible}` | **Borderline**: `{total_borderline}` | **Not Eligible**: `{total_ineligible}` | **Pending**: `{total_missing}`\n\n" +
+                    "\n".join(table_lines) +
+                    roster_section +
+                    links_line
                 )
                 return {"type": "answer", "content": content}
 
+            return {
+                "type": "answer",
+                "content": "No MST eligibility records have been computed yet. Upload attendance records and click **Recalculate Eligibility** first.",
+            }
+
         # ── Handler 10: General Intelligent Fallback ──────────────────────────
-        total_students = conn.execute(text("SELECT COUNT(*) FROM students")).scalar() or 0
-        total_classes = conn.execute(text("SELECT COUNT(*) FROM classes")).scalar() or 0
-        total_rooms = conn.execute(text("SELECT COUNT(*) FROM rooms")).scalar() or 0
+        total_students = conn.execute(text("SELECT COUNT(id) FROM students")).scalar() or 0
+        total_classes = conn.execute(text("SELECT COUNT(id) FROM classes")).scalar() or 0
+        total_rooms = conn.execute(text("SELECT COUNT(id) FROM rooms")).scalar() or 0
         return {
             "type": "answer",
             "content": (
                 f"### 👋 EduDuty MST Operations Assistant\n\n"
-                f"Active system status: **{total_students} students**, **{total_classes} classes (2nd & 3rd Year)**, and **{total_rooms} lecture classrooms** (335, 336, 346, 347, 348, 349).\n\n"
+                f"Active system status: **{total_students} students**, **{total_classes} classes**, and **{total_rooms} examination rooms**.\n\n"
                 f"You can ask me questions like:\n"
-                f"- **Eligibility counts**: *'How many CI-1 students are eligible for MST-1?'*\n"
+                f"- **Eligibility counts**: *'How many students are eligible for MST-1 and MST-2?'*\n"
+                f"- **Eligibility PDF**: *'Download eligible students PDF for MST-1'* or *'Not eligible PDF for MST-2'*\n"
                 f"- **Borderline students**: *'List borderline students in CI-1'*\n"
                 f"- **Classrooms & capacity**: *'What rooms are configured?'*\n"
-                f"- **Faculty availability**: *'Which teachers are free for duty?'* or *'Show teaching clashes'*\n"
-                f"- **Duty scheduler**: *'How does duty scheduling work?'*\n"
+                f"- **Faculty availability**: *'Which teachers are free for duty?'*\n"
                 f"- **VT follow-up**: *'Who are the VT candidates after MST-2?'* or *'What is the VT rule?'*\n"
                 f"- **Student PDF reports**: *'PDF for roll 241001'* or *'Seating PDF for MST-1 in Room 335'*"
             )
         }
+    finally:
+        if is_pg:
+            try:
+                conn.rollback()
+            except Exception:
+                pass

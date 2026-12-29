@@ -329,13 +329,14 @@ def get_or_create_user_from_jwt(db: Session, payload: dict) -> models.User:
 
     # Security hardening: in production, never trust user-editable user_metadata for RBAC roles.
     if is_production_env():
-        role = app_metadata.get("role")
+        explicit_role = app_metadata.get("role")
     else:
-        role = app_metadata.get("role") or user_metadata.get("role") or payload.get("role")
+        explicit_role = app_metadata.get("role") or user_metadata.get("role") or payload.get("role")
 
-    # Fail-safe RBAC rule: Unknown or unmapped roles default to VIEWER (no elevated permissions)
-    if not role or role not in ALL_ROLES:
-        role = VIEWER
+    # Normalize explicit role if valid
+    valid_explicit_role = explicit_role if (explicit_role and explicit_role in ALL_ROLES) else None
+    # Fail-safe default for new/unmapped users
+    role = valid_explicit_role or VIEWER
 
     app_faculty_id = app_metadata.get("faculty_id")
     if isinstance(app_faculty_id, bool) or not isinstance(app_faculty_id, int):
@@ -345,18 +346,28 @@ def get_or_create_user_from_jwt(db: Session, payload: dict) -> models.User:
     if sub:
         user = db.query(models.User).filter(models.User.supabase_uid == sub).first()
         if user:
+            changed = False
+            if valid_explicit_role and valid_explicit_role != user.role:
+                user.role = valid_explicit_role
+                changed = True
             if user.faculty_id is None and app_faculty_id is not None:
                 user.faculty_id = app_faculty_id
+                changed = True
+            if changed:
                 db.commit()
             return user
 
-    # 2. Lookup by email
+    # 2. Lookup by email (also attaches pre-provisioned Settings login assignments)
     user = db.query(models.User).filter(models.User.email == email).first()
     if user:
         changed = False
         if sub and not user.supabase_uid:
             user.supabase_uid = sub
             changed = True
+        if valid_explicit_role and (not user.role or user.role == VIEWER or valid_explicit_role != VIEWER):
+            if user.role != valid_explicit_role and not (user.faculty_id is not None and valid_explicit_role == VIEWER):
+                user.role = valid_explicit_role
+                changed = True
         if user.faculty_id is None and app_faculty_id is not None:
             user.faculty_id = app_faculty_id
             changed = True

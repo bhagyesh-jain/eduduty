@@ -1,3 +1,4 @@
+import os
 import pytest
 from unittest.mock import AsyncMock, patch
 from sqlalchemy import create_engine
@@ -53,8 +54,9 @@ async def test_ai_router_resolves_exam_and_room_pdf(test_db):
 async def test_ai_router_does_not_return_hardcoded_seating_1_1(test_db):
     # When no entity can be resolved, message with 'pdf' keyword must NOT return /pdf/seating/1/1
     # It must fall through to the query path.
-    with patch("ai_service._llm_chat", new=AsyncMock(side_effect=["SELECT 1", "Here is your answer."])):
-        res = await ai_service.handle_ai_message("How can I download a pdf report?", test_db)
-        assert res["type"] == "answer"
-        assert res["content"] != "/pdf/seating/1/1"
-        assert res["content"] == "Here is your answer."
+    with patch.dict(os.environ, {"APP_ENV": "test", "ENABLE_FREEFORM_SQL_READ": "true"}):
+        with patch("ai_service._llm_chat", new=AsyncMock(side_effect=["SELECT 1", "Here is your answer."])):
+            res = await ai_service.handle_ai_message("How can I download a pdf report?", test_db)
+            assert res["type"] == "answer"
+            assert res["content"] != "/pdf/seating/1/1"
+            assert res["content"] == "Here is your answer."

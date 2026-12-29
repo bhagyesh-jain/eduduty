@@ -5,7 +5,12 @@ import datetime
 from decimal import Decimal
 
 def get_classes(db: Session):
-    return db.query(models.Class).all()
+    return (
+        db.query(models.Class)
+        .filter(models.Class.active.is_(True))
+        .order_by(models.Class.year, models.Class.name)
+        .all()
+    )
 
 def get_class_by_name(db: Session, name: str):
     return db.query(models.Class).filter(models.Class.name == name).first()
@@ -75,40 +80,60 @@ def update_eligibility_override(db: Session, eligibility_id: int, override: bool
         db.refresh(db_record)
     return db_record
 
-def compute_eligibility_for_student(db: Session, student_id: int, mst_exam_id: int):
-    # Dummy logic to calculate eligibility from attendance_records
+def get_eligibility_threshold(db: Session) -> int:
+    """Return configured MST eligibility attendance threshold (50 or 75, default 50)."""
+    rule = db.query(models.SystemRule).filter(models.SystemRule.key == "eligibility_threshold_pct").first()
+    if rule and rule.value is not None:
+        try:
+            val = int(round(float(rule.value)))
+            if val in (50, 75):
+                return val
+        except (TypeError, ValueError):
+            pass
+    return 50
+
+
+def compute_eligibility_for_student(
+    db: Session,
+    student_id: int,
+    mst_exam_id: int,
+    threshold_pct: float | None = None,
+):
     records = db.query(models.AttendanceRecord).filter(models.AttendanceRecord.student_id == student_id).all()
     if not records:
-        return
-        
+        return None
+
+    threshold = float(threshold_pct) if threshold_pct is not None else float(get_eligibility_threshold(db))
+    borderline_low = max(0.0, threshold - 5.0)
+
     total_conducted = sum(r.classes_conducted for r in records)
     total_attended = sum(r.classes_attended for r in records)
-    
+
     overall_pct = (Decimal(total_attended) / Decimal(total_conducted) * 100) if total_conducted > 0 else 0
     overall_pct = round(overall_pct, 2)
-    
+
     lowest_pct = min([(Decimal(r.classes_attended) / Decimal(r.classes_conducted) * 100) if r.classes_conducted > 0 else 0 for r in records]) if records else 0
     lowest_pct = round(lowest_pct, 2)
-    
+
     status = "Missing"
     if total_conducted > 0:
-        if overall_pct >= 50:
+        if overall_pct >= threshold:
             status = "Eligible"
-        elif 45 <= overall_pct < 50:
+        elif borderline_low <= overall_pct < threshold:
             status = "Borderline"
         else:
             status = "Not eligible"
-            
+
     el_record = db.query(models.MstEligibility).filter(
         models.MstEligibility.student_id == student_id,
         models.MstEligibility.mst_exam_id == mst_exam_id
     ).first()
-    
+
     if el_record:
         el_record.overall_pct = overall_pct
         el_record.lowest_subject_pct = lowest_pct
-        # Status won't change if it was already manually overridden (unless we want to recalculate base status)
-        el_record.status = status
+        if not el_record.override:
+            el_record.status = status
     else:
         el_record = models.MstEligibility(
             student_id=student_id,
@@ -118,10 +143,45 @@ def compute_eligibility_for_student(db: Session, student_id: int, mst_exam_id: i
             status=status
         )
         db.add(el_record)
-        
+
     db.commit()
     db.refresh(el_record)
     return el_record
+
+
+def recalculate_eligibility_threshold(db: Session, threshold_pct: float) -> int:
+    """Recompute all student eligibility records for active exams using the updated threshold."""
+    borderline_low = max(0.0, float(threshold_pct) - 5.0)
+    records = db.query(models.MstEligibility).all()
+    if records:
+        updated = 0
+        for rec in records:
+            overall = float(rec.overall_pct or 0.0)
+            if overall <= 0:
+                continue
+            if overall >= float(threshold_pct):
+                new_status = "Eligible"
+            elif borderline_low <= overall < float(threshold_pct):
+                new_status = "Borderline"
+            else:
+                new_status = "Not eligible"
+            if not rec.override:
+                rec.status = new_status
+                updated += 1
+        db.commit()
+        return updated
+
+    # Fallback: compute from attendance records for all active exams
+    count = 0
+    students = db.query(models.Student).filter(models.Student.active.is_(True)).all()
+    exams = db.query(models.MstExam).filter(models.MstExam.active.is_(True)).all()
+    for ex in exams:
+        for s in students:
+            if ex.class_id and s.class_id != ex.class_id:
+                continue
+            if compute_eligibility_for_student(db, s.id, ex.id, threshold_pct=float(threshold_pct)):
+                count += 1
+    return count
 
 
 # ── Timetable ──────────────────────────────────────────────────────────────────
@@ -193,21 +253,50 @@ def get_timetable_for_class(db: Session, class_id: int, semester: str = None):
         results.append(entry)
     return results
 
+import re as _re
+
+EXEMPT_ABBREVIATIONS = {"SHB", "PG", "VK"}
+_EXEMPT_NAME_PREFIXES = ("shilpa bhalerao", "praveen gupta", "vandana kate", "praveen", "vandana")
+_DEPT_CORE_RE = _re.compile(
+    r"\b(csit|cse|cs|cy|it|computer\s+science|cyber(?:\s+security)?|information\s+technology)\b",
+    _re.IGNORECASE,
+)
+
+
+def is_faculty_exempt(faculty: models.Faculty | None) -> bool:
+    """Return True for inactive, DB-exempt, or policy-exempt faculty (SHB, PG, VK)."""
+    if not faculty or not getattr(faculty, "active", True):
+        return True
+    if getattr(faculty, "exempt_from_duty", False):
+        return True
+    abbr = (faculty.abbreviation or "").strip().upper()
+    if abbr in EXEMPT_ABBREVIATIONS:
+        return True
+    norm = _re.sub(r"^(prof\.?|dr\.?)\s*", "", (faculty.name or "").strip().lower())
+    if any(norm == p or norm.startswith(p + " ") for p in _EXEMPT_NAME_PREFIXES):
+        return True
+    return False
+
+
+def is_non_dept_faculty(faculty: models.Faculty | None) -> bool:
+    """Return True when faculty belongs explicitly to a non-CSIT/CSE department (period-only)."""
+    if not faculty:
+        return False
+    dept = (faculty.department or "").strip()
+    if not dept:
+        return False
+    return not bool(_DEPT_CORE_RE.search(dept))
+
+
 def check_faculty_availability(db: Session, day_of_week: str, period_start: str, period_end: str):
     """
     Core clash rule (from timetable images):
     A faculty member is BLOCKED if they have ANY class, in ANY year/class, whose
-    period overlaps this slot. This correctly catches cases like 'MG' (Prof. Manoj
-    Gupta) who appears in both CI-1 and CI-2 sheets — one clash row in any sheet
-    is enough to block them.
-
-    Overlap condition: existing.start < new.end  AND  existing.end > new.start
-    (string comparison works because times are zero-padded HH:MM format)
+    period overlaps this slot (exact period-only overlap check).
     """
-    all_faculty = db.query(models.Faculty).all()
+    all_faculty = db.query(models.Faculty).filter(models.Faculty.active.is_(True)).all()
     overlapping_entries = active_timetable_query(db).filter(
         models.FacultyTimetable.day_of_week == day_of_week,
-        # standard interval-overlap test
         models.FacultyTimetable.period_start < period_end,
         models.FacultyTimetable.period_end > period_start,
     ).all()
@@ -217,7 +306,7 @@ def check_faculty_availability(db: Session, day_of_week: str, period_start: str,
 
     results = []
     for f in all_faculty:
-        if f.exempt_from_duty:
+        if is_faculty_exempt(f):
             results.append(schemas.FacultyAvailabilityResult(
                 faculty_id=f.id,
                 faculty_name=f.name,
@@ -237,6 +326,13 @@ def check_faculty_availability(db: Session, day_of_week: str, period_start: str,
                     f"Year {clash.year} class — {clash.subject_code or 'class'} "
                     f"({clash.period_start}–{clash.period_end})"
                 ),
+            ))
+        elif is_non_dept_faculty(f):
+            results.append(schemas.FacultyAvailabilityResult(
+                faculty_id=f.id,
+                faculty_name=f.name,
+                status="Available",
+                reason=f"Period-only ({f.department}): free during {period_start}–{period_end}",
             ))
         else:
             results.append(schemas.FacultyAvailabilityResult(
@@ -263,11 +359,12 @@ OVERRIDABLE_FINAL_STATUSES = ("under_review", "excused", "completed")
 
 
 def _find_mst_exam(db: Session, student, label: str):
-    """Newest exam with this label, preferring the student's class, else unscoped."""
+    """Newest active exam with this label, preferring the student's class, else unscoped."""
     exam = (
         db.query(models.MstExam)
         .filter(models.MstExam.label == label,
-                models.MstExam.class_id == student.class_id)
+                models.MstExam.class_id == student.class_id,
+                models.MstExam.active.is_(True))
         .order_by(models.MstExam.id.desc())
         .first()
     )
@@ -275,7 +372,8 @@ def _find_mst_exam(db: Session, student, label: str):
         exam = (
             db.query(models.MstExam)
             .filter(models.MstExam.label == label,
-                    models.MstExam.class_id.is_(None))
+                    models.MstExam.class_id.is_(None),
+                    models.MstExam.active.is_(True))
             .order_by(models.MstExam.id.desc())
             .first()
         )
@@ -506,19 +604,30 @@ def _faculty_day_duties(db: Session, faculty_id: int, exam_date):
     return rows
 
 
-def propose_invigilation_duties(db: Session, mst_exam_ids: list):
-    """Return a duty proposal: assignments + explanations + unfilled rooms.
+def propose_invigilation_duties(
+    db: Session,
+    mst_exam_ids: list,
+    invigilators_per_room: int = 2,
+):
+    """Return a duty proposal (>= invigilators_per_room per room) + explanations + unfilled rooms.
 
     Does NOT write anything. Call apply_duty_proposal() to save.
     """
+    target_per_room = max(1, int(invigilators_per_room or 2))
     exams = (
         db.query(models.MstExam)
-        .filter(models.MstExam.id.in_(mst_exam_ids))
+        .filter(models.MstExam.id.in_(mst_exam_ids), models.MstExam.active.is_(True))
         .order_by(models.MstExam.exam_date, models.MstExam.id)
         .all()
     )
-    faculty = {f.id: f for f in db.query(models.Faculty).all()}
-    rooms = {r.id: r.room_number for r in db.query(models.Room).all()}
+    faculty = {
+        f.id: f
+        for f in db.query(models.Faculty).filter(models.Faculty.active.is_(True)).all()
+    }
+    rooms = {
+        r.id: r.room_number
+        for r in db.query(models.Room).filter(models.Room.active.is_(True)).all()
+    }
 
     # running counts: existing assigned duties per faculty (all dates) + proposal
     total_duties = {
@@ -527,11 +636,12 @@ def propose_invigilation_duties(db: Session, mst_exam_ids: list):
         for f in faculty.values()
     }
     # (faculty_id, date) -> list of (start, end) already committed in this proposal
-    proposal_busy = {}
+    proposal_busy: dict[tuple[int, str], list[tuple[str, str]]] = {}
 
     proposal = []
     unfilled = []
     skipped_exams = []
+    filled_rooms_set = set()
 
     for exam in exams:
         day, start, end = _exam_slot(exam)
@@ -544,6 +654,7 @@ def propose_invigilation_duties(db: Session, mst_exam_ids: list):
         room_ids = sorted({
             s.room_id for s in
             db.query(models.Seat.room_id).filter_by(mst_exam_id=exam.id).distinct()
+            if s.room_id in rooms
         })
         if not room_ids:
             skipped_exams.append({
@@ -552,83 +663,117 @@ def propose_invigilation_duties(db: Session, mst_exam_ids: list):
             })
             continue
 
+        # Track faculty already assigned/proposed on this exact exam so we don't duplicate
+        exam_assigned_fac = {
+            d.faculty_id
+            for d in db.query(models.InvigilationDuty).filter_by(
+                mst_exam_id=exam.id, status="Assigned"
+            ).all()
+            if d.faculty_id is not None
+        }
+
         for room_id in room_ids:
-            # skip rooms that already have a duty assigned in the DB
-            existing = db.query(models.InvigilationDuty).filter_by(
-                mst_exam_id=exam.id, room_id=room_id).first()
-            if existing and existing.faculty_id and existing.status == "Assigned":
+            existing_assigned = (
+                db.query(models.InvigilationDuty)
+                .filter_by(mst_exam_id=exam.id, room_id=room_id, status="Assigned")
+                .filter(models.InvigilationDuty.faculty_id.isnot(None))
+                .all()
+            )
+            needed = max(0, target_per_room - len(existing_assigned))
+            if needed == 0:
+                filled_rooms_set.add((exam.id, room_id))
                 continue
 
-            candidates = []   # (total_duties, name, faculty, reason)
-            blockers = []
-            for f in faculty.values():
-                if f.exempt_from_duty:
-                    blockers.append(f"{f.name}: exempt ({f.exempt_reason or 'by admin'})")
-                    continue
-                clash = active_timetable_query(db).filter(
-                    models.FacultyTimetable.faculty_id == f.id,
-                    models.FacultyTimetable.day_of_week == day,
-                    models.FacultyTimetable.period_start < end,
-                    models.FacultyTimetable.period_end > start,
-                ).first()
-                if clash:
-                    blockers.append(
-                        f"{f.name}: teaching "
-                        f"{clash.subject_code or 'a class'} ({clash.period_start}-{clash.period_end})")
-                    continue
-                # overlapping invigilation duty already in DB
-                overlap = False
-                for d, e in _faculty_day_duties(db, f.id, exam.exam_date):
-                    es, ee = _exam_slot(e)[1:]
-                    if es and _slots_overlap(start, end, es, ee):
+            proposed_for_room = 0
+            last_blockers: list[str] = []
+            for slot_idx in range(needed):
+                candidates = []
+                blockers = []
+                for f in faculty.values():
+                    if is_faculty_exempt(f):
+                        blockers.append(f"{f.name}: exempt ({f.exempt_reason or 'policy exemption'})")
+                        continue
+                    if is_non_dept_faculty(f):
+                        blockers.append(f"{f.name}: non-dept ({f.department}; period-only)")
+                        continue
+                    if f.id in exam_assigned_fac:
+                        blockers.append(f"{f.name}: already assigned in {exam.label}")
+                        continue
+                    clash = active_timetable_query(db).filter(
+                        models.FacultyTimetable.faculty_id == f.id,
+                        models.FacultyTimetable.day_of_week == day,
+                        models.FacultyTimetable.period_start < end,
+                        models.FacultyTimetable.period_end > start,
+                    ).first()
+                    if clash:
                         blockers.append(
-                            f"{f.name}: already invigilating room "
-                            f"{rooms.get(d.room_id, d.room_id)} ({es}-{ee})")
-                        overlap = True
-                        break
-                if overlap:
-                    continue
-                # overlapping duty already proposed in this run
-                for ps, pe in proposal_busy.get((f.id, str(exam.exam_date)), []):
-                    if _slots_overlap(start, end, ps, pe):
-                        blockers.append(f"{f.name}: already proposed for an overlapping slot")
-                        overlap = True
-                        break
-                if overlap:
-                    continue
-                # max duties per day
-                day_count = sum(
-                    1 for d, e in _faculty_day_duties(db, f.id, exam.exam_date)
-                ) + sum(
-                    1 for (fid, fdate), slots in proposal_busy.items()
-                    if fid == f.id and fdate == str(exam.exam_date)
-                    for _ in slots
-                )
-                if day_count >= (f.max_duties_per_day or 2):
-                    blockers.append(
-                        f"{f.name}: at daily limit ({day_count}/{f.max_duties_per_day or 2})")
-                    continue
-                candidates.append((total_duties[f.id], f.name, f,
-                                   f"No class {start}-{end}; {total_duties[f.id]} duties so far"))
+                            f"{f.name}: teaching "
+                            f"{clash.subject_code or 'a class'} ({clash.period_start}-{clash.period_end})")
+                        continue
+                    # overlapping invigilation duty already in DB
+                    overlap = False
+                    for d, e in _faculty_day_duties(db, f.id, exam.exam_date):
+                        es, ee = _exam_slot(e)[1:]
+                        if es and _slots_overlap(start, end, es, ee):
+                            blockers.append(
+                                f"{f.name}: already invigilating room "
+                                f"{rooms.get(d.room_id, d.room_id)} ({es}-{ee})")
+                            overlap = True
+                            break
+                    if overlap:
+                        continue
+                    # overlapping duty already proposed in this run
+                    for ps, pe in proposal_busy.get((f.id, str(exam.exam_date)), []):
+                        if _slots_overlap(start, end, ps, pe):
+                            blockers.append(f"{f.name}: already proposed for an overlapping slot")
+                            overlap = True
+                            break
+                    if overlap:
+                        continue
+                    # max duties per day
+                    day_count = sum(
+                        1 for d, e in _faculty_day_duties(db, f.id, exam.exam_date)
+                    ) + sum(
+                        1 for (fid, fdate), slots in proposal_busy.items()
+                        if fid == f.id and fdate == str(exam.exam_date)
+                        for _ in slots
+                    )
+                    if day_count >= (f.max_duties_per_day or 2):
+                        blockers.append(
+                            f"{f.name}: at daily limit ({day_count}/{f.max_duties_per_day or 2})")
+                        continue
+                    candidates.append((total_duties[f.id], f.name, f,
+                                       f"Free {start}-{end}; {total_duties[f.id]} duties so far (Slot {len(existing_assigned) + slot_idx + 1}/{target_per_room})"))
 
-            if candidates:
-                candidates.sort(key=lambda c: (c[0], c[1]))
-                _, _, chosen, why = candidates[0]
-                proposal.append({
-                    "mst_exam_id": exam.id,
-                    "exam_label": exam.label,
-                    "exam_date": str(exam.exam_date),
-                    "time_slot": exam.time_slot,
-                    "room_id": room_id,
-                    "room_number": rooms.get(room_id, str(room_id)),
-                    "faculty_id": chosen.id,
-                    "faculty_name": chosen.name,
-                    "reason": why,
-                })
-                total_duties[chosen.id] += 1
-                proposal_busy.setdefault(
-                    (chosen.id, str(exam.exam_date)), []).append((start, end))
+                if candidates:
+                    candidates.sort(key=lambda c: (c[0], c[1]))
+                    _, _, chosen, why = candidates[0]
+                    proposal.append({
+                        "mst_exam_id": exam.id,
+                        "exam_label": exam.label,
+                        "exam_date": str(exam.exam_date),
+                        "time_slot": exam.time_slot,
+                        "room_id": room_id,
+                        "room_number": rooms.get(room_id, str(room_id)),
+                        "faculty_id": chosen.id,
+                        "faculty_name": chosen.name,
+                        "slot_number": len(existing_assigned) + slot_idx + 1,
+                        "reason": why,
+                    })
+                    total_duties[chosen.id] += 1
+                    exam_assigned_fac.add(chosen.id)
+                    proposal_busy.setdefault(
+                        (chosen.id, str(exam.exam_date)), []).append((start, end))
+                    proposed_for_room += 1
+                else:
+                    last_blockers = blockers
+                    break
+
+            total_after = len(existing_assigned) + proposed_for_room
+            if total_after >= target_per_room:
+                filled_rooms_set.add((exam.id, room_id))
             else:
+                missing_slots = target_per_room - total_after
                 unfilled.append({
                     "mst_exam_id": exam.id,
                     "exam_label": exam.label,
@@ -636,8 +781,9 @@ def propose_invigilation_duties(db: Session, mst_exam_ids: list):
                     "time_slot": exam.time_slot,
                     "room_id": room_id,
                     "room_number": rooms.get(room_id, str(room_id)),
-                    "reason": "No free faculty",
-                    "blockers": blockers,
+                    "missing_slots": missing_slots,
+                    "reason": "No free faculty" if total_after == 0 else f"Only {total_after}/{target_per_room} invigilators assigned",
+                    "blockers": last_blockers,
                 })
 
     return {
@@ -646,37 +792,75 @@ def propose_invigilation_duties(db: Session, mst_exam_ids: list):
         "skipped_exams": skipped_exams,
         "stats": {
             "exams": len(exams),
-            "rooms_filled": len(proposal),
+            "rooms_filled": len(filled_rooms_set),
+            "assignments_proposed": len(proposal),
             "rooms_unfilled": len(unfilled),
         },
     }
 
 
 def apply_duty_proposal(db: Session, assignments: list, changed_by: int = None):
-    """Save a reviewed proposal. Each assignment: {mst_exam_id, room_id, faculty_id}."""
+    """Save a reviewed proposal supporting >=2 invigilators per room. Rejects exempt faculty."""
     applied = []
     now = datetime.datetime.utcnow()
     for a in assignments:
-        d = db.query(models.InvigilationDuty).filter_by(
-            mst_exam_id=a["mst_exam_id"], room_id=a["room_id"]).first()
-        if not d:
-            d = models.InvigilationDuty(
-                mst_exam_id=a["mst_exam_id"], room_id=a["room_id"], status="Unfilled")
-            db.add(d)
+        fac = db.query(models.Faculty).filter_by(id=a["faculty_id"]).first()
+        if not fac:
+            raise ValueError(f"Faculty {a['faculty_id']} not found.")
+        if is_faculty_exempt(fac):
+            raise ValueError(f"Faculty '{fac.name}' is exempt from invigilation duties and cannot be assigned.")
+
+        # Reuse exact match or an unfilled/absent slot in that room before inserting a 2nd/3rd row
+        same_fac_duty = db.query(models.InvigilationDuty).filter_by(
+            mst_exam_id=a["mst_exam_id"],
+            room_id=a["room_id"],
+            faculty_id=fac.id,
+        ).first()
+        if same_fac_duty:
+            d = same_fac_duty
+        else:
+            unfilled_slot = (
+                db.query(models.InvigilationDuty)
+                .filter(
+                    models.InvigilationDuty.mst_exam_id == a["mst_exam_id"],
+                    models.InvigilationDuty.room_id == a["room_id"],
+                    models.InvigilationDuty.status != "Assigned",
+                )
+                .first()
+            )
+            if unfilled_slot:
+                d = unfilled_slot
+                old_faculty = d.faculty_id
+                d.faculty_id = fac.id
+                d.status = "Assigned"
+                d.assigned_at = now
+                db.flush()
+            else:
+                old_faculty = None
+                d = models.InvigilationDuty(
+                    mst_exam_id=a["mst_exam_id"],
+                    room_id=a["room_id"],
+                    faculty_id=fac.id,
+                    status="Assigned",
+                    assigned_at=now,
+                )
+                db.add(d)
+                db.flush()
+        if same_fac_duty:
+            old_faculty = d.faculty_id
+            d.faculty_id = fac.id
+            d.status = "Assigned"
+            d.assigned_at = now
             db.flush()
-        old_faculty = d.faculty_id
-        d.faculty_id = a["faculty_id"]
-        d.status = "Assigned"
-        d.assigned_at = now
-        faculty = db.query(models.Faculty).filter_by(id=a["faculty_id"]).first()
+
         db.add(models.AuditLog(
             table_name="invigilation_duties",
             record_id=d.id,
             field_changed="faculty_id",
             old_value=str(old_faculty) if old_faculty else None,
-            new_value=str(a["faculty_id"]),
+            new_value=str(fac.id),
             changed_by=changed_by,
-            reason=f"Auto-scheduler proposal applied: {faculty.name if faculty else a['faculty_id']}",
+            reason=f"Auto-scheduler proposal applied: {fac.name}",
         ))
         applied.append(d.id)
     db.commit()

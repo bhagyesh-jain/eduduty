@@ -1,13 +1,54 @@
 'use client'
 
 import { useState } from 'react'
+import Link from 'next/link'
 import { AIChat } from '@/components/AIChat'
-import { Bot, Cloud, Lock, Cpu } from 'lucide-react'
+import { Bot, Cloud, Lock, Cpu, Eye } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
+import { buttonVariants } from '@/components/ui/button'
 import AIHealthBanner from '@/components/AIHealthBanner'
+import { useAuth } from '@/lib/auth/context'
+import { can } from '@/lib/permissions'
+import { cn } from '@/lib/utils'
 
 export default function AIPage() {
   const [selectedPrompt, setSelectedPrompt] = useState<string>('')
+  const { role, loading: authLoading } = useAuth()
+  const canReadAi = can(role, 'ai.read')
+  const canWriteAi = can(role, 'ai.write')
+
+  if (!authLoading && !canReadAi) {
+    return (
+      <div className="max-w-xl mx-auto py-12">
+        <Card className="border-amber-500/30">
+          <CardContent className="p-6 flex flex-col items-center text-center gap-3">
+            <div className="h-10 w-10 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center justify-center">
+              <Eye className="h-5 w-5" />
+            </div>
+            <div className="space-y-1">
+              <h1 className="text-lg font-semibold">AI Assistant Restricted</h1>
+              <p className="text-sm text-muted-foreground">
+                Your current role (<span className="font-mono">{role ?? 'VIEWER'}</span>) has read-only dashboard permissions and does not have AI query access.
+              </p>
+            </div>
+            <Link href="/dashboard" className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'mt-2')}>
+              Back to Dashboard
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
+  const prompts = [
+    'How many CI-1 students are eligible for MST-1?',
+    'List borderline students in CI-1',
+    'What classrooms are configured for MST?',
+    'How does duty scheduling work?',
+    'Who are the VT candidates after MST-2?',
+    'PDF for roll 241001',
+    ...(canWriteAi ? ['Override roll 241001 for MST-1, medical leave'] : []),
+  ]
 
   return (
     <div className="space-y-6 animate-in fade-in duration-500">
@@ -18,8 +59,8 @@ export default function AIPage() {
             AI Assistant
           </h1>
           <p className="text-muted-foreground mt-2">
-            Ask questions about attendance, eligibility, or duty rosters in plain English. 
-            Propose changes — all writes require your confirmation.
+            Ask questions about attendance, eligibility, or duty rosters in plain English.
+            {canWriteAi && ' Propose changes — all writes require your confirmation.'}
           </p>
         </div>
       </div>
@@ -32,7 +73,7 @@ export default function AIPage() {
         {[
           { icon: <Cloud className="h-3 w-3" />, label: 'Cloud AI — Groq or Gemini (no local install)' },
           { icon: <Lock className="h-3 w-3" />,  label: 'Data never leaves your server' },
-          { icon: <Lock className="h-3 w-3" />,  label: 'Writes need human confirmation' },
+          { icon: <Lock className="h-3 w-3" />,   label: 'Writes need human confirmation' },
           { icon: <Cpu className="h-3 w-3" />,   label: 'Falls back to Ollama if available' },
         ].map(chip => (
           <div key={chip.label} className="flex items-center gap-1.5 rounded-full border bg-secondary/60 px-3 py-1 text-muted-foreground">
@@ -47,15 +88,7 @@ export default function AIPage() {
         <CardContent className="pt-4 pb-3">
           <p className="text-xs font-medium text-muted-foreground mb-2 uppercase tracking-wide">Example prompts (click to send)</p>
           <div className="flex flex-wrap gap-2 text-xs">
-            {[
-              'How many CI-1 students are eligible for MST-1?',
-              'List borderline students in CI-1',
-              'What classrooms are configured for MST?',
-              'How does duty scheduling work?',
-              'Who are the VT candidates after MST-2?',
-              'PDF for roll 241001',
-              'Override roll 241001 for MST-1, medical leave',
-            ].map(prompt => (
+            {prompts.map(prompt => (
               <button
                 key={prompt}
                 type="button"

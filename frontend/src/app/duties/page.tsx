@@ -13,10 +13,28 @@ import { useToast } from "@/components/ui/use-toast"
 import {
   Users, Calendar, Clock, Sparkles, CheckCircle2, AlertCircle,
   RefreshCw, UserCheck, ShieldCheck, Printer, UserPlus,
-  ChevronRight, Edit3, Trash2
+  ChevronRight, Edit3, Trash2, UserX, Eye
 } from 'lucide-react'
 import { apiFetch, getApiErrorMessage, getCachedJson, openAuthenticatedFile } from '@/lib/api'
 import { useAuth } from '@/lib/auth/context'
+import { can } from '@/lib/permissions'
+
+const EXEMPT_ABBRS = new Set(["SHB", "PG", "VK"])
+const EXEMPT_NAME_RE = /\b(shilpa\s*bhalerao|praveen\s*gupta|vandana\s*kate|praveen|vandana)\b/i
+const DEPT_CORE_RE = /(csit|cse|cyber|\bcs\b|\bcy\b|\bit\b|computer|information)/i
+
+function isExemptFaculty(f: { name?: string | null; abbreviation?: string | null; exempt_from_duty?: boolean | null }): boolean {
+  if (f.exempt_from_duty) return true
+  const abbr = (f.abbreviation ?? "").trim().toUpperCase()
+  if (EXEMPT_ABBRS.has(abbr)) return true
+  return EXEMPT_NAME_RE.test((f.name ?? "").trim())
+}
+
+function isNonDeptFaculty(f: { department?: string | null }): boolean {
+  const d = (f.department ?? "").trim()
+  if (!d) return false
+  return !DEPT_CORE_RE.test(d)
+}
 
 type Exam = { id: number; label: string; exam_date: string | null; time_slot: string | null; class_id: number | null; class_name?: string | null; year?: number | null; display_name?: string | null }
 
@@ -60,7 +78,7 @@ type Proposal = {
   proposal: ProposalRow[]
   unfilled: UnfilledRow[]
   skipped_exams: { mst_exam_id: number; label: string; reason: string }[]
-  stats: { exams: number; rooms_filled: number; rooms_unfilled: number }
+  stats: { exams: number; rooms_filled: number; assignments_proposed?: number; rooms_unfilled: number }
 }
 
 type ActiveDuty = {
@@ -70,6 +88,7 @@ type ActiveDuty = {
   faculty_id: number | null
   faculty_name: string | null
   status: string
+  replaced_from?: string | null
 }
 
 export default function DutiesPage() {
@@ -103,8 +122,32 @@ export default function DutiesPage() {
   const [manualRoomId, setManualRoomId] = useState<string>("")
   const [manualFacultyId, setManualFacultyId] = useState<string>("")
 
+  // Absent marking & replacement modal state
+  const [absentDuty, setAbsentDuty] = useState<ActiveDuty | null>(null)
+  const [absentReason, setAbsentReason] = useState("")
+  const [replacementFacultyId, setReplacementFacultyId] = useState("")
+  const [markingAbsent, setMarkingAbsent] = useState(false)
+
   const { toast } = useToast()
-  const { session, loading: authLoading } = useAuth()
+  const { session, loading: authLoading, role } = useAuth()
+  const canGenerate = can(role, "duty.generate")
+  const canAssign = can(role, "duty.assign")
+
+  const assignableFaculty = useMemo(() => {
+    return facultyList
+      .filter((f) => !isExemptFaculty(f))
+      .sort((a, b) => {
+        const ndA = isNonDeptFaculty(a) ? 1 : 0
+        const ndB = isNonDeptFaculty(b) ? 1 : 0
+        if (ndA !== ndB) return ndA - ndB
+        return a.name.localeCompare(b.name)
+      })
+  }, [facultyList])
+
+  const activeExam = useMemo(
+    () => exams.find((e) => e.id === activeExamId) ?? null,
+    [exams, activeExamId]
+  )
 
   // Load initial exams, faculty, rooms
   useEffect(() => {
@@ -304,19 +347,50 @@ export default function DutiesPage() {
     }
   }
 
-  // Reassign active duty directly
-  const handleReassignActiveDuty = async (roomId: number, facultyId: number) => {
+  // Reassign active duty directly (updates exact duty row without clobbering co-invigilator)
+  const handleReassignActiveDuty = async (dutyId: number, roomId: number, facultyId: number) => {
     if (activeExamId == null) return
     try {
       const res = await apiFetch("/mst/duties/assign", {
         method: "POST",
-        body: JSON.stringify({ mst_exam_id: activeExamId, room_id: roomId, faculty_id: facultyId }),
+        body: JSON.stringify({ mst_exam_id: activeExamId, room_id: roomId, faculty_id: facultyId, duty_id: dutyId }),
       })
       if (!res.ok) throw new Error(await getApiErrorMessage(res, "Reassign failed"))
       toast({ title: "Duty Reassigned" })
       loadActiveDuties(activeExamId)
     } catch (e) {
       toast({ title: "Reassign failed", description: (e as Error).message, variant: "destructive" })
+    }
+  }
+
+  // Mark duty absent with optional immediate replacement
+  const handleMarkAbsentSubmit = async () => {
+    if (!absentDuty || !absentReason.trim()) return
+    setMarkingAbsent(true)
+    try {
+      const res = await apiFetch(`/mst/duties/${absentDuty.id}/mark-absent`, {
+        method: "POST",
+        body: JSON.stringify({
+          reason: absentReason.trim(),
+          replacement_faculty_id: replacementFacultyId ? Number(replacementFacultyId) : null,
+        }),
+      })
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "Mark absent failed"))
+      const data = await res.json().catch(() => null)
+      toast({
+        title: replacementFacultyId ? "Marked absent & replaced" : "Faculty marked absent",
+        description: data?.replacement_faculty_name
+          ? `Assigned ${data.replacement_faculty_name} to Room ${absentDuty.room_number}.`
+          : `Room ${absentDuty.room_number} slot marked Absent.`,
+      })
+      setAbsentDuty(null)
+      setAbsentReason("")
+      setReplacementFacultyId("")
+      if (activeExamId != null) loadActiveDuties(activeExamId)
+    } catch (e) {
+      toast({ title: "Could not mark absent", description: (e as Error).message, variant: "destructive" })
+    } finally {
+      setMarkingAbsent(false)
     }
   }
 
@@ -392,12 +466,20 @@ export default function DutiesPage() {
 
         {/* Global Tab Switcher */}
         <div className="flex items-center gap-2">
-          <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as "proposal" | "active")}>
+          {!canAssign && !canGenerate && (
+            <Badge variant="outline" className="gap-1.5 text-xs">
+              <Eye className="h-3.5 w-3.5" />
+              Read-only
+            </Badge>
+          )}
+          <Tabs value={canGenerate ? activeTab : "active"} onValueChange={(v) => setActiveTab(v as "proposal" | "active")}>
             <TabsList className="h-9">
-              <TabsTrigger value="proposal" className="text-xs gap-1.5">
-                <Sparkles className="h-3.5 w-3.5" />
-                Auto-Scheduler & Edit
-              </TabsTrigger>
+              {canGenerate && (
+                <TabsTrigger value="proposal" className="text-xs gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Auto-Scheduler & Edit
+                </TabsTrigger>
+              )}
               <TabsTrigger value="active" className="text-xs gap-1.5">
                 <ShieldCheck className="h-3.5 w-3.5" />
                 Active Duty Roster
@@ -408,7 +490,7 @@ export default function DutiesPage() {
       </div>
 
       {/* ── TAB 1: AUTO-SCHEDULER & EDITABLE PROPOSAL ────────────────────────── */}
-      {activeTab === "proposal" && (
+      {canGenerate && activeTab === "proposal" && (
         <div className="space-y-6">
           {/* Exam Selection Card */}
           <Card className="border-border/70 shadow-sm bg-card/60 backdrop-blur-sm">
@@ -502,6 +584,23 @@ export default function DutiesPage() {
           {/* Proposal Results View */}
           {proposalResult && (
             <div className="space-y-6">
+              {proposalResult.skipped_exams && proposalResult.skipped_exams.length > 0 && (
+                <Card className="border-amber-500/35 bg-amber-500/10 shadow-sm">
+                  <CardHeader className="py-3 px-5">
+                    <CardTitle className="text-xs font-semibold text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                      <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+                      Prerequisites Missing for {proposalResult.skipped_exams.length} Exam(s)
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="px-5 pb-3 pt-0 text-xs space-y-1">
+                    {proposalResult.skipped_exams.map((sk) => (
+                      <div key={sk.mst_exam_id} className="text-amber-900/90 dark:text-amber-100">
+                        <span className="font-semibold">{sk.label}:</span> {sk.reason}
+                      </div>
+                    ))}
+                  </CardContent>
+                </Card>
+              )}
               {/* Proposal KPI Stats */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <Card className="border-emerald-500/20 bg-emerald-500/5 shadow-sm">
@@ -601,12 +700,12 @@ export default function DutiesPage() {
                           </TableHeader>
                           <TableBody>
                             {group.rows.map((row) => (
-                              <TableRow key={`${row.mst_exam_id}-${row.room_id}`} className="hover:bg-muted/10">
+                              <TableRow key={`${row.mst_exam_id}-${row.room_id}-${row.index}`} className="hover:bg-muted/10">
                                 <TableCell className="font-mono font-bold text-xs">
                                   Room {row.room_number}
                                 </TableCell>
                                 <TableCell>
-                                  {/* Interactive Faculty Selector */}
+                                  {/* Interactive Faculty Selector (excludes exempt SHB/PG/VK) */}
                                   <Select
                                     value={String(row.faculty_id)}
                                     onValueChange={(val) => handleEditProposedFaculty(row.index, Number(val))}
@@ -615,13 +714,13 @@ export default function DutiesPage() {
                                       <SelectValue>{row.faculty_name}</SelectValue>
                                     </SelectTrigger>
                                     <SelectContent>
-                                      {facultyList.map((f) => (
+                                      {assignableFaculty.map((f) => (
                                         <SelectItem key={f.id} value={String(f.id)} className="text-xs">
                                           <div className="flex items-center justify-between gap-2 w-full">
                                             <span>{f.name}</span>
-                                            {f.department && (
-                                              <span className="text-[10px] text-muted-foreground">({f.department})</span>
-                                            )}
+                                            <span className="text-[10px] text-muted-foreground">
+                                              {isNonDeptFaculty(f) ? `${f.department} · Period-only` : `(${f.department || "CSIT"})`}
+                                            </span>
                                           </div>
                                         </SelectItem>
                                       ))}
@@ -665,7 +764,7 @@ export default function DutiesPage() {
                     <div className="grid gap-3 sm:grid-cols-2">
                       {editableUnfilled.map((u, uIdx) => (
                         <div
-                          key={`${u.mst_exam_id}-${u.room_id}`}
+                          key={`${u.mst_exam_id}-${u.room_id}-${uIdx}`}
                           className="rounded-xl border border-amber-500/20 bg-background/80 p-3.5 space-y-2 shadow-sm"
                         >
                           <div className="flex items-center justify-between">
@@ -687,12 +786,12 @@ export default function DutiesPage() {
                           <div className="pt-2 border-t flex items-center gap-2">
                             <Select onValueChange={(val) => handleAssignUnfilledRoom(uIdx, Number(val))}>
                               <SelectTrigger className="h-8 text-xs flex-1">
-                                <SelectValue placeholder="Override & Assign Teacher" />
+                                <SelectValue placeholder="Override & Assign Teacher">Override &amp; Assign Teacher</SelectValue>
                               </SelectTrigger>
                               <SelectContent>
-                                {facultyList.map((f) => (
+                                {assignableFaculty.map((f) => (
                                   <SelectItem key={f.id} value={String(f.id)} className="text-xs">
-                                    {f.name} ({f.department || "Faculty"})
+                                    {f.name} ({isNonDeptFaculty(f) ? `${f.department} · Period-only` : (f.department || "CSIT")})
                                   </SelectItem>
                                 ))}
                               </SelectContent>
@@ -710,7 +809,7 @@ export default function DutiesPage() {
       )}
 
       {/* ── TAB 2: ACTIVE LIVE DUTY ROSTER ──────────────────────────────────── */}
-      {activeTab === "active" && (
+      {(activeTab === "active" || !canGenerate) && (
         <div className="space-y-6">
           {/* Active Roster Toolbar */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl border bg-card/80 backdrop-blur-sm shadow-sm">
@@ -723,7 +822,9 @@ export default function DutiesPage() {
                 onValueChange={(v) => setActiveExamId(Number(v))}
               >
                 <SelectTrigger className="min-w-[260px] h-9 text-xs font-medium">
-                  <SelectValue placeholder="Pick Exam" />
+                  <SelectValue placeholder="Pick Exam">
+                    {activeExam ? (activeExam.display_name || activeExam.label) : "Pick Exam"}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {exams.map((e) => (
@@ -737,15 +838,17 @@ export default function DutiesPage() {
             </div>
 
             <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-9 gap-1.5 text-xs shadow-sm"
-                onClick={() => setShowManualModal(true)}
-              >
-                <UserPlus className="h-3.5 w-3.5" />
-                Assign Duty
-              </Button>
+              {canAssign && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-9 gap-1.5 text-xs shadow-sm"
+                  onClick={() => setShowManualModal(true)}
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Assign Duty
+                </Button>
+              )}
               {activeExamId != null && (
                 <Button
                   variant="outline"
@@ -809,10 +912,14 @@ export default function DutiesPage() {
                   <TableHeader className="bg-muted/30">
                     <TableRow>
                       <TableHead className="w-[120px] text-xs font-semibold">Room</TableHead>
-                      <TableHead className="w-[140px] text-xs font-semibold">Status</TableHead>
+                      <TableHead className="w-[120px] text-xs font-semibold">Status</TableHead>
                       <TableHead className="text-xs font-semibold">Assigned Invigilator</TableHead>
-                      <TableHead className="w-[240px] text-xs font-semibold">Reassign Faculty</TableHead>
-                      <TableHead className="w-[100px] text-right text-xs font-semibold">Action</TableHead>
+                      {canAssign && (
+                        <>
+                          <TableHead className="w-[230px] text-xs font-semibold">Reassign Faculty</TableHead>
+                          <TableHead className="w-[200px] text-right text-xs font-semibold">Actions</TableHead>
+                        </>
+                      )}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -823,17 +930,22 @@ export default function DutiesPage() {
                         </TableCell>
                         <TableCell>
                           <Badge
-                            variant={d.status === "Assigned" ? "default" : "secondary"}
+                            variant={d.status === "Assigned" ? "default" : d.status === "Absent" ? "destructive" : "secondary"}
                             className="text-[10px] font-medium"
                           >
                             {d.status}
                           </Badge>
                         </TableCell>
                         <TableCell>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-semibold text-foreground">
                               {d.faculty_name || "Unassigned"}
                             </span>
+                            {d.replaced_from && (
+                              <span className="text-[10px] text-muted-foreground">
+                                (Replaced {d.replaced_from})
+                              </span>
+                            )}
                             {d.faculty_id && facultyWorkload[d.faculty_id] && (
                               <Badge variant="outline" className="text-[9px] font-mono px-1 py-0">
                                 {facultyWorkload[d.faculty_id]} duty
@@ -841,36 +953,60 @@ export default function DutiesPage() {
                             )}
                           </div>
                         </TableCell>
-                        <TableCell>
-                          {/* Live Reassignment Dropdown */}
-                          <Select
-                            value={d.faculty_id ? String(d.faculty_id) : ""}
-                            onValueChange={(val) => handleReassignActiveDuty(d.room_id, Number(val))}
-                          >
-                            <SelectTrigger className="h-8 text-xs font-medium w-full max-w-[200px]">
-                              <SelectValue placeholder="Swap Teacher" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {facultyList.map((f) => (
-                                <SelectItem key={f.id} value={String(f.id)} className="text-xs">
-                                  {f.name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleUnassignActiveDuty(d.id)}
-                            className="h-8 px-2 text-xs text-muted-foreground hover:text-destructive"
-                            title="Unassign invigilator"
-                          >
-                            <Trash2 className="h-3.5 w-3.5 mr-1" />
-                            Remove
-                          </Button>
-                        </TableCell>
+                        {canAssign && (
+                          <>
+                            <TableCell>
+                              {/* Live Reassignment Dropdown showing names, not raw IDs */}
+                              <Select
+                                value={d.faculty_id ? String(d.faculty_id) : ""}
+                                onValueChange={(val) => handleReassignActiveDuty(d.id, d.room_id, Number(val))}
+                              >
+                                <SelectTrigger className="h-8 text-xs font-medium w-full max-w-[210px]">
+                                  <SelectValue placeholder="Swap Teacher">
+                                    {d.faculty_name || "Swap Teacher"}
+                                  </SelectValue>
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {assignableFaculty.map((f) => (
+                                    <SelectItem key={f.id} value={String(f.id)} className="text-xs">
+                                      {f.name}{isNonDeptFaculty(f) ? ` (${f.department} · Period-only)` : ""}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <div className="flex items-center justify-end gap-1">
+                                {d.faculty_id && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => {
+                                      setAbsentDuty(d)
+                                      setAbsentReason("")
+                                      setReplacementFacultyId("")
+                                    }}
+                                    className="h-8 px-2 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                                    title="Mark invigilator absent & assign replacement"
+                                  >
+                                    <UserX className="h-3.5 w-3.5 mr-1" />
+                                    Absent
+                                  </Button>
+                                )}
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => handleUnassignActiveDuty(d.id)}
+                                  className="h-8 px-2 text-xs text-muted-foreground hover:text-destructive"
+                                  title="Unassign invigilator"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 mr-1" />
+                                  Remove
+                                </Button>
+                              </div>
+                            </TableCell>
+                          </>
+                        )}
                       </TableRow>
                     ))}
                   </TableBody>
@@ -890,7 +1026,7 @@ export default function DutiesPage() {
               Assign Invigilator
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Assign a faculty member to an exam hall for the active examination slot.
+              Assign a faculty member to an exam hall for the active examination slot. Exempt faculty are excluded.
             </DialogDescription>
           </DialogHeader>
 
@@ -899,7 +1035,11 @@ export default function DutiesPage() {
               <label className="text-muted-foreground font-medium block mb-1">Examination Hall</label>
               <Select value={manualRoomId} onValueChange={(v) => setManualRoomId(v ?? "")}>
                 <SelectTrigger className="h-8 text-xs">
-                  <SelectValue placeholder="Select Room" />
+                  <SelectValue placeholder="Select Room">
+                    {manualRoomId
+                      ? `Room ${rooms.find((r) => String(r.id) === manualRoomId)?.room_number ?? ""}`
+                      : "Select Room"}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {rooms.map((r) => (
@@ -915,12 +1055,16 @@ export default function DutiesPage() {
               <label className="text-muted-foreground font-medium block mb-1">Faculty Member</label>
               <Select value={manualFacultyId} onValueChange={(v) => setManualFacultyId(v ?? "")}>
                 <SelectTrigger className="h-8 text-xs">
-                  <SelectValue placeholder="Select Faculty" />
+                  <SelectValue placeholder="Select Faculty">
+                    {manualFacultyId
+                      ? (assignableFaculty.find((f) => String(f.id) === manualFacultyId)?.name ?? "Select Faculty")
+                      : "Select Faculty"}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  {facultyList.map((f) => (
+                  {assignableFaculty.map((f) => (
                     <SelectItem key={f.id} value={String(f.id)} className="text-xs">
-                      {f.name} ({f.department || "Faculty"})
+                      {f.name} ({isNonDeptFaculty(f) ? `${f.department} · Period-only` : (f.department || "CSIT")})
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -939,6 +1083,68 @@ export default function DutiesPage() {
               className="bg-primary text-xs"
             >
               Assign Duty
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── MARK ABSENT & REPLACEMENT MODAL ───────────────────────────────────── */}
+      <Dialog open={Boolean(absentDuty)} onOpenChange={(o) => !o && setAbsentDuty(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-base flex items-center gap-2">
+              <UserX className="h-4 w-4 text-amber-600" />
+              Mark Invigilator Absent &amp; Replace
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Record absence for {absentDuty?.faculty_name || "invigilator"} in Room {absentDuty?.room_number} and optionally assign an immediate replacement.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-2 text-xs">
+            <div className="space-y-1">
+              <label className="text-muted-foreground font-medium block">Reason for Absence *</label>
+              <Input
+                placeholder="e.g. Medical leave / emergency"
+                value={absentReason}
+                onChange={(e) => setAbsentReason(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-muted-foreground font-medium block">Replacement Invigilator (Optional)</label>
+              <Select value={replacementFacultyId} onValueChange={(v) => setReplacementFacultyId(v ?? "")}>
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue placeholder="Keep marked absent (no replacement yet)">
+                    {replacementFacultyId
+                      ? (assignableFaculty.find((f) => String(f.id) === replacementFacultyId)?.name ?? "Selected replacement")
+                      : "Keep marked absent (no replacement yet)"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {assignableFaculty
+                    .filter((f) => f.id !== absentDuty?.faculty_id)
+                    .map((f) => (
+                      <SelectItem key={f.id} value={String(f.id)} className="text-xs">
+                        {f.name} ({isNonDeptFaculty(f) ? `${f.department} · Period-only` : (f.department || "CSIT")})
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setAbsentDuty(null)} disabled={markingAbsent}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              onClick={handleMarkAbsentSubmit}
+              disabled={!absentReason.trim() || markingAbsent}
+            >
+              {markingAbsent ? "Saving..." : replacementFacultyId ? "Confirm Replacement" : "Mark Absent"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -18,6 +18,19 @@ const jsonCache = new Map<string, CacheEntry>()
 const inFlightGets = new Map<string, Promise<Response>>()
 let cacheEpoch = 0
 
+type ApiMutationListener = (endpoint: string, method: string) => void
+const mutationListeners = new Set<ApiMutationListener>()
+
+/**
+ * Subscribe to successful non-GET API mutations for reactive cross-tab refresh.
+ */
+export function onApiMutated(callback: ApiMutationListener): () => void {
+  mutationListeners.add(callback)
+  return () => {
+    mutationListeners.delete(callback)
+  }
+}
+
 let cachedAccessToken: string | null = null
 let cachedTokenExpiresAt = 0 // ms epoch
 
@@ -155,6 +168,10 @@ async function prepareFetchArgs(endpoint: string, options: ApiFetchOptions) {
   const normalized = normalizeEndpoint(endpoint)
   const url = endpoint.startsWith('http') ? endpoint : `${getApiBaseUrl()}${normalized}`
   const fetchOptions: ApiFetchOptions = { ...options, headers }
+  const method = (options.method || 'GET').toUpperCase()
+  if (options.bypassCache || method !== 'GET') {
+    fetchOptions.cache = 'no-store'
+  }
   delete fetchOptions.bypassCache
   return { url, cacheKey: normalized, fetchOptions: fetchOptions as RequestInit }
 }
@@ -229,14 +246,26 @@ export async function apiFetch(endpoint: string, options: ApiFetchOptions = {}):
   const { url, fetchOptions } = await prepareFetchArgs(endpoint, options)
 
   if (isGet && !options.signal) {
+    if (bypass) {
+      inFlightGets.delete(cacheKey)
+    }
     return executeInFlightGet(url, cacheKey, fetchOptions)
   }
 
   const response = await fetch(url, fetchOptions)
 
-  // Automatically invalidate GET cache after any mutating request
+  // Automatically invalidate GET cache and notify listeners after any mutating request
   if (!isGet && method !== 'HEAD') {
     invalidateApiCache()
+    if (response.ok) {
+      for (const listener of Array.from(mutationListeners)) {
+        try {
+          listener(cacheKey, method)
+        } catch {
+          // Ignore subscriber errors
+        }
+      }
+    }
   }
 
   return response
@@ -296,8 +325,36 @@ export async function apiFetchJson<T = unknown>(endpoint: string, options: ApiFe
   return res.json() as Promise<T>
 }
 
+function extractFilenameFromHeader(header: string | null): string | null {
+  if (!header) return null
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\n]+)/i)
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/['"]/g, ''))
+    } catch {
+      return utf8Match[1].trim().replace(/['"]/g, '')
+    }
+  }
+  const plainMatch = header.match(/filename=([^;\n]+)/i)
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim().replace(/['"]/g, '')
+  }
+  return null
+}
+
+function triggerBlobDownload(blobUrl: string, filename: string): void {
+  const a = document.createElement('a')
+  a.href = blobUrl
+  a.download = filename
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
 /**
  * Open or download an authenticated binary file (PDF / Excel) via Bearer JWT fetch + Blob URL.
+ * Automatically falls back to direct file download if popup blockers block window.open.
  */
 export async function openAuthenticatedFile(endpoint: string, downloadFilename?: string): Promise<void> {
   const res = await apiFetch(endpoint, { bypassCache: true })
@@ -305,16 +362,27 @@ export async function openAuthenticatedFile(endpoint: string, downloadFilename?:
     throw new Error(await getApiErrorMessage(res))
   }
   const blob = await res.blob()
+  if (blob.size === 0) {
+    throw new Error('Server returned an empty file.')
+  }
   const blobUrl = URL.createObjectURL(blob)
+  const headerName = extractFilenameFromHeader(res.headers.get('content-disposition'))
+  const fallbackName =
+    downloadFilename ||
+    headerName ||
+    (blob.type.includes('pdf')
+      ? 'eduduty-report.pdf'
+      : blob.type.includes('spreadsheet') || blob.type.includes('excel')
+      ? 'eduduty-export.xlsx'
+      : 'eduduty-download')
+
   if (downloadFilename) {
-    const a = document.createElement('a')
-    a.href = blobUrl
-    a.download = downloadFilename
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+    triggerBlobDownload(blobUrl, fallbackName)
   } else {
-    window.open(blobUrl, '_blank', 'noopener,noreferrer')
+    const opened = window.open(blobUrl, '_blank', 'noopener,noreferrer')
+    if (!opened || opened.closed || typeof opened.closed === 'undefined') {
+      triggerBlobDownload(blobUrl, fallbackName)
+    }
   }
   setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
 }
