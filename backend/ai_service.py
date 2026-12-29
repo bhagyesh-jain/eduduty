@@ -568,6 +568,43 @@ def execute_structured_reporting_op(
     }
 
 
+
+def validate_write_proposal(op_json: dict, db: Session) -> str | None:
+    """Return an error if a proposed write targets records that do not exist.
+
+    Runs before the Confirm/Dismiss proposal is shown, so the UI never offers
+    to confirm an override/mark/assignment for a non-existent student etc.
+    execute_write_op re-checks at confirm time.
+    """
+    op = op_json.get("operation")
+    if op in ("override_eligibility", "mark_attempt_status"):
+        roll = str(op_json.get("roll_number") or "").strip()
+        label = op_json.get("mst_label")
+        student = db.query(models.Student).filter(models.Student.roll_number == roll).first() if roll else None
+        if not student:
+            return f"Student with roll number {roll or '(missing)'} not found. No change was proposed."
+        exam = db.query(models.MstExam).filter(models.MstExam.label == label).first()
+        if not exam:
+            return f"Exam {label} not found. No change was proposed."
+        if op == "override_eligibility":
+            if not (op_json.get("reason") or "").strip():
+                return "A reason is required for an eligibility override. No change was proposed."
+            el = db.query(models.MstEligibility).filter_by(student_id=student.id, mst_exam_id=exam.id).first()
+            if not el:
+                return f"No eligibility record for roll {roll} in {label} yet. Upload attendance first; no change was proposed."
+    elif op == "assign_duty":
+        faculty_name = op_json.get("faculty_name")
+        label = op_json.get("mst_label")
+        room_number = op_json.get("room_number")
+        faculty = db.query(models.Faculty).filter(models.Faculty.name.ilike(f"%{faculty_name}%")).first() if faculty_name else None
+        if not faculty:
+            return f"Faculty '{faculty_name}' not found. No change was proposed."
+        if not db.query(models.MstExam).filter(models.MstExam.label == label).first():
+            return f"Exam {label} not found. No change was proposed."
+        if not db.query(models.Room).filter(models.Room.room_number == room_number).first():
+            return f"Room {room_number} not found. No change was proposed."
+    return None
+
 # ── Write op dispatcher ────────────────────────────────────────────────────────
 
 def execute_write_op(
@@ -981,12 +1018,19 @@ async def handle_ai_message(
             if op_json.get("operation") not in ALLOWED_WRITE_OPS:
                 raise ValueError("Operation not in allow-list.")
 
+            validation_error = validate_write_proposal(op_json, db)
+            if validation_error:
+                return {"type": "error", "content": validation_error}
+
             return {"type": "write_proposal", "content": op_json}
 
         except (ConnectionError, RuntimeError):
             # Fallback local write intent parser when LLM is offline
             fb_op = _fallback_write_intent(message, db)
             if fb_op:
+                validation_error = validate_write_proposal(fb_op, db)
+                if validation_error:
+                    return {"type": "error", "content": validation_error}
                 return {"type": "write_proposal", "content": fb_op}
             return {"type": "error", "content": "AI write parser offline. Please specify the operation clearly, e.g., 'Override roll 0827CI241001 for MST-1 with reason Medical ground'."}
         except (json.JSONDecodeError, ValueError) as e:

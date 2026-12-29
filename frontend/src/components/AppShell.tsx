@@ -17,7 +17,7 @@ function normalizePath(path: string | null | undefined): string {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname()
-  const { session, loading } = useAuth()
+  const { session, loading, role } = useAuth()
 
   const normPath = normalizePath(pathname)
   const isPublicRoute = PUBLIC_ROUTES.includes(normPath)
@@ -26,7 +26,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return <main className="min-h-screen flex-1 min-w-0">{children}</main>
   }
 
-  if (loading || !session) {
+  if (loading || !session || !role) {
     return (
       <div className="flex min-h-screen w-full items-center justify-center bg-background p-6">
         <div className="flex flex-col items-center gap-3 text-center">
@@ -35,7 +35,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
-            <span>{loading ? 'Verifying session...' : 'Redirecting to sign in...'}</span>
+            <span>{loading || (session && !role) ? 'Verifying session...' : 'Redirecting to sign in...'}</span>
           </div>
         </div>
       </div>

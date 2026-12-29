@@ -117,7 +117,8 @@ function getRollRange(students: HallSeatStudent[]): string {
 
 function getRoomCapacity(room: RoomSeating): number {
   const deskCapacity = room.seats.length * 2
-  if (room.capacity && room.capacity > 0) return Math.max(room.capacity, deskCapacity)
+  // Room capacity is the ceiling; a layout preset must never inflate it.
+  if (room.capacity && room.capacity > 0) return Math.min(room.capacity, deskCapacity || room.capacity)
   return deskCapacity
 }
 
@@ -608,9 +609,10 @@ export default function SeatingTrackerPage() {
     const selected = rooms.filter((r) => selectedRoomIds.includes(r.id))
     if (presetBenchesPerRoom !== null) {
       const multiplier = pairingMode === "single" ? 1 : 2
-      return selected.length * presetBenchesPerRoom * multiplier
+      const layoutCapacity = presetBenchesPerRoom * multiplier
+      return selected.reduce((acc, r) => acc + Math.min(layoutCapacity, r.capacity || layoutCapacity), 0)
     }
-    return selected.reduce((acc, r) => acc + (r.capacity || 72), 0)
+    return selected.reduce((acc, r) => acc + (r.capacity || 60), 0)
   }, [rooms, selectedRoomIds, presetBenchesPerRoom, pairingMode])
 
   // Set attendance mark explicitly or toggle

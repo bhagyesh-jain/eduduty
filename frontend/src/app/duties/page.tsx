@@ -250,10 +250,18 @@ export default function DutiesPage() {
       setProposalResult(data)
       setEditableProposal(data.proposal)
       setEditableUnfilled(data.unfilled)
-      toast({
-        title: "Duty Proposal Generated",
-        description: `Proposed ${data.proposal.length} invigilation assignments. You can edit any faculty assignment before applying.`,
-      })
+      if (data.proposal.length === 0) {
+        toast({
+          title: "No duty assignments proposed",
+          description: "Nothing is ready to apply. Check seating, eligible faculty, timetables and exam prerequisites, then generate again.",
+          variant: "destructive",
+        })
+      } else {
+        toast({
+          title: "Duty Proposal Generated",
+          description: `Proposed ${data.proposal.length} invigilation assignments. You can edit any faculty assignment before applying.`,
+        })
+      }
     } catch (e) {
       toast({ title: "Could not generate proposal", description: (e as Error).message, variant: "destructive" })
     } finally {
@@ -646,7 +654,7 @@ export default function DutiesPage() {
                       <div className="text-3xl font-bold font-mono text-foreground tabular-nums mt-0.5">
                         {proposalResult.stats.exams}
                       </div>
-                      <div className="text-[11px] text-muted-foreground mt-0.5">Ready to review & apply</div>
+                      <div className="text-[11px] text-muted-foreground mt-0.5">{editableProposal.length > 0 ? "Ready to review & apply" : "No assignments proposed"}</div>
                     </div>
                     <div className="h-10 w-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center">
                       <Calendar className="h-5 w-5" />

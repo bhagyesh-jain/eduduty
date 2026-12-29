@@ -124,6 +124,24 @@ async def test_ai_write_proposal_confirm_flow_remains_intact():
     db_main = SessionLocal()
     db_reader = AIReaderSessionLocal()
 
+    # Proposal validation now requires the target records to exist.
+    import models
+    cls = db_main.query(models.Class).filter_by(name="AI-PROP-TEST").first()
+    if not cls:
+        cls = models.Class(name="AI-PROP-TEST", branch="CSIT", year=3)
+        db_main.add(cls); db_main.flush()
+    student = db_main.query(models.Student).filter_by(roll_number="2026101").first()
+    if not student:
+        student = models.Student(roll_number="2026101", name="Proposal Test", class_id=cls.id)
+        db_main.add(student); db_main.flush()
+    exam = db_main.query(models.MstExam).filter_by(label="MST-1", class_id=cls.id).first()
+    if not exam:
+        exam = models.MstExam(label="MST-1", class_id=cls.id)
+        db_main.add(exam); db_main.flush()
+    if not db_main.query(models.MstEligibility).filter_by(student_id=student.id, mst_exam_id=exam.id).first():
+        db_main.add(models.MstEligibility(student_id=student.id, mst_exam_id=exam.id, status="not_eligible"))
+    db_main.commit()
+
     write_json = '{"operation": "override_eligibility", "roll_number": "2026101", "mst_label": "MST-1", "reason": "Medical exemption"}'
 
     with patch.object(ai_service, "_llm_chat", return_value=write_json):
