@@ -486,6 +486,36 @@ def _norm_name(n) -> str:
     return re.sub(r"[^a-z]", "", (n or "").lower())
 
 
+def _norm_roll(roll) -> str:
+    """Canonical roll number: no whitespace, upper-case (dedupe key)."""
+    return re.sub(r"\s+", "", str(roll or "")).strip().upper()
+
+
+def _find_student_by_roll(db: Session, roll: str):
+    """Find a student by normalized roll, tolerating case/space variants
+    already stored in the DB (prevents duplicate students on re-upload)."""
+    norm = _norm_roll(roll)
+    if not norm:
+        return None
+    student = crud.get_student_by_roll(db, norm)
+    if student:
+        return student
+    for s in db.query(models.Student).all():
+        if _norm_roll(s.roll_number) == norm:
+            return s
+    return None
+
+
+def _exams_for_class(db: Session, class_id: int) -> list[models.MstExam]:
+    """All active exams applicable to a class (eligibility must be computed
+    for every exam of the class on upload, attempted or not)."""
+    return db.query(models.MstExam).filter(
+        models.MstExam.active.is_(True),
+        or_(models.MstExam.class_id == class_id,
+            models.MstExam.class_id.is_(None)),
+    ).all()
+
+
 def _parse_subject_sheet(df) -> dict | None:
     """Parse one per-subject attendance sheet.
 
@@ -531,7 +561,27 @@ def _parse_subject_sheet(df) -> dict | None:
     if col_roll is None or col_total is None:
         return None
 
-    total = _to_int(df.iloc[header_idx, col_total])
+    # A subject sheet has a Subject/Faculty header block above the titles
+    # and a NUMERIC totals cell on the header row. A flat attendance sheet
+    # ("Enrollment No. | Student Name | Total Classes Conducted | Attended")
+    # has neither — its header row is pure titles. Without this guard flat
+    # files were misparsed as subject sheets with total_classes=0, which
+    # created duplicate students and "Missing" eligibility for everyone.
+    # Labels present (even if value cell parsing yielded "") count too.
+    has_header_block = (
+        subj_code is not None or subj_name is not None
+        or faculty_name is not None
+    )
+    total_cell = df.iloc[header_idx, col_total]
+    try:
+        float(str(total_cell).strip())
+        numeric_total = True
+    except (ValueError, TypeError):
+        numeric_total = False
+    if not has_header_block and not numeric_total:
+        return None
+
+    total = _to_int(total_cell)
     students = []
     for r in range(header_idx + 1, len(df)):
         cells = [str(v).strip() for v in df.iloc[r].tolist()]
@@ -676,6 +726,13 @@ def _class_from_filename(db: Session, filename: str):
     branch = m.group(1).upper() if m else "CI-1"
     sem_m = re.search(r"\b(II|III|IV|V|VI)\b", (filename or "").upper())
     roman = sem_m.group(1) if sem_m else ""
+    # "CI-1 VI.xlsx" must match existing "CI-1 Sem VI", not create a
+    # duplicate class "CI-1 VI" holding a second copy of every student.
+    if roman:
+        for existing in db.query(models.Class).filter(models.Class.active.is_(True)).all():
+            ename = existing.name.upper()
+            if ename.startswith(branch) and re.search(rf"\b{roman}\b", ename):
+                return existing, roman
     year = {"II": 2, "III": 2, "IV": 2, "V": 3, "VI": 3}.get(roman, 2)
     name = f"{branch} {roman}" if roman else branch
     c = crud.get_class_by_name(db, name)
@@ -754,7 +811,8 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
     else:
         cls, semester = _class_from_filename(db, filename)
 
-    target_exams = get_non_attempted_exams_for_class(db, cls.id)
+    target_exams = _exams_for_class(db, cls.id) or \
+        get_non_attempted_exams_for_class(db, cls.id)
     sheets_summary = []
     total_records = 0
     students_seen = set()
@@ -781,8 +839,13 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
             models.AttendanceRecord.source_file == filename).delete()
         db.flush()
         n = 0
-        for roll, name, attended in parsed["students"]:
-            student = crud.get_student_by_roll(db, roll)
+        seen_rolls_in_sheet = set()
+        for raw_roll, name, attended in parsed["students"]:
+            roll = _norm_roll(raw_roll)
+            if not roll or roll in seen_rolls_in_sheet:
+                continue
+            seen_rolls_in_sheet.add(roll)
+            student = _find_student_by_roll(db, roll)
             if not student:
                 student = models.Student(roll_number=roll, name=name,
                                          class_id=cls.id)
@@ -801,7 +864,9 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
                     })
                 if name != "Unknown" and student.name in ("Unknown", "", None):
                     student.name = name
-                    db.flush()
+                if not student.active:
+                    student.active = True
+                db.flush()
             db.add(models.AttendanceRecord(
                 student_id=student.id,
                 faculty_id=faculty.id if faculty else None,
@@ -999,8 +1064,12 @@ async def upload_attendance(
 
     try:
         df = xls.parse(xls.sheet_names[0])
-        # Normalize column names for lookup (case/space/underscore-insensitive)
-        colmap = {str(c).strip().lower().replace("_", " ").replace("-", " "): c for c in df.columns}
+        # Normalize column names (case/punctuation/space-insensitive) so
+        # "Enrollment No." and "Total Classes Conducted" match their aliases.
+        def _norm_col(c):
+            return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ",
+                                              str(c).strip().lower())).strip()
+        colmap = {_norm_col(c): c for c in df.columns}
         def col(*names):
             for n in names:
                 if n in colmap:
@@ -1008,7 +1077,7 @@ async def upload_attendance(
             return None
         c_roll = col("roll number", "roll no", "roll", "enrollment number", "enrollment no", "enrollment", "scholar no", "scholar", "id", "student id")
         c_name = col("name", "student name", "candidate name", "student", "full name")
-        c_total = col("total classes", "classes conducted", "total", "conducted", "held", "lectures held", "total lectures", "total class")
+        c_total = col("total classes conducted", "total classes", "classes conducted", "total", "conducted", "held", "lectures held", "total lectures", "total class")
         c_att = col("attended", "classes attended", "attended classes", "present", "lectures attended", "total attended")
         c_batch = [colmap[k] for k in ("batch", "batch number", "batch no") if k in colmap]
         def row_batch(row):
@@ -1028,18 +1097,37 @@ async def upload_attendance(
             except Exception:
                 return default
 
+        if not c_roll or not c_total or not c_att:
+            raise HTTPException(
+                status_code=422,
+                detail="Flat attendance file needs Enrollment/Roll, "
+                       "Total Classes Conducted and Attended columns; "
+                       f"found: {list(df.columns)}",
+            )
+        effective_batch = (batch_label or "").strip() or filename
+        # Parse + dedupe rows by normalized roll first (last row wins).
+        parsed_rows = {}
+        for _, row in df.iterrows():
+            roll_number = _norm_roll(row.get(c_roll, ''))
+            if not roll_number or roll_number in ('NAN', 'NONE'):
+                continue
+            name = str(row.get(c_name, 'Unknown')).strip() if c_name else 'Unknown'
+            if not name or name.lower() == 'nan':
+                name = 'Unknown'
+            parsed_rows[roll_number] = (
+                name,
+                safe_int(row.get(c_total, 0)),
+                safe_int(row.get(c_att, 0)),
+                row_batch(row),
+            )
+
         imported_count = 0
+        students_created = 0
         class_conflicts = []
         seen_conflicts = set()
-        for _, row in df.iterrows():
-            roll_number = str(row.get(c_roll, '')).strip() if c_roll else ''
-            if not roll_number or roll_number.lower() in ('nan', 'none', ''):
-                continue
-            name     = str(row.get(c_name, 'Unknown')).strip() if c_name else 'Unknown'
-            total    = safe_int(row.get(c_total, 0)) if c_total else 0
-            attended = safe_int(row.get(c_att, 0)) if c_att else 0
-            batch_number = row_batch(row)
-            student  = crud.get_student_by_roll(db, roll_number)
+        student_ids = []
+        for roll_number, (name, total, attended, batch_number) in parsed_rows.items():
+            student = _find_student_by_roll(db, roll_number)
             if not student:
                 student = models.Student(
                     roll_number=roll_number,
@@ -1048,8 +1136,9 @@ async def upload_attendance(
                     batch_number=batch_number
                 )
                 db.add(student)
-                db.commit()
+                db.flush()
                 db.refresh(student)
+                students_created += 1
             else:
                 if student.class_id != target_class.id and roll_number not in seen_conflicts:
                     seen_conflicts.add(roll_number)
@@ -1062,17 +1151,35 @@ async def upload_attendance(
                     })
                 if batch_number and not student.batch_number:
                     student.batch_number = batch_number
-                    db.commit()
-            att = schemas.AttendanceRecordBase(
+                if not student.active:
+                    student.active = True
+                db.flush()
+            # Idempotent re-upload: replace this batch's prior record for
+            # the student instead of stacking duplicates.
+            db.query(models.AttendanceRecord).filter(
+                models.AttendanceRecord.student_id == student.id,
+                models.AttendanceRecord.batch_label == effective_batch,
+            ).delete()
+            db.add(models.AttendanceRecord(
                 student_id=student.id,
                 classes_conducted=total,
-                classes_attended=attended
-            )
-            crud.create_attendance_record(db, att)
-            target_exams = get_non_attempted_exams_for_class(db, student.class_id)
-            for ex in target_exams:
-                crud.compute_eligibility_for_student(db, student.id, ex.id)
+                classes_attended=attended,
+                source_file=filename,
+                batch_label=effective_batch,
+            ))
+            student_ids.append(student.id)
             imported_count += 1
+        db.commit()
+
+        # Eligibility for every active exam of the target class, computed
+        # once per student after all attendance rows are in.
+        target_exams = _exams_for_class(db, target_class.id) or \
+            get_non_attempted_exams_for_class(db, target_class.id)
+        eligibility_computed = 0
+        for sid in student_ids:
+            for ex in target_exams:
+                if crud.compute_eligibility_for_student(db, sid, ex.id):
+                    eligibility_computed += 1
         # Record the import so the dashboard activity feed can show it
         db.add(models.AuditLog(
             table_name="attendance_records",
@@ -1084,11 +1191,18 @@ async def upload_attendance(
         db.commit()
         return {
             "filename": file.filename,
+            "format": "flat",
             "rows_imported": imported_count,
+            "students_created": students_created,
+            "eligibility_computed": eligibility_computed,
             "class": target_class.name,
             "class_conflicts": class_conflicts
         }
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
 
 # ── Import Batch Management ──────────────────────────────────────────────────
