@@ -11,7 +11,7 @@ from main import app
 from database import get_db
 
 
-def test_flat_upload_requires_class_id_and_returns_422():
+def test_flat_upload_derives_class_dynamically():
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -48,13 +48,12 @@ def test_flat_upload_requires_class_id_and_returns_422():
             df.to_excel(writer, index=False)
         excel_bytes = excel_buf.getvalue()
 
-        # 1. Flat upload without class_id must return 422
+        # 1. Flat upload without class_id derives/creates class from filename
         res_no_class = client.post(
             "/upload-attendance/",
-            files={"file": ("flat_attendance.xlsx", excel_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            files={"file": ("EC-A Sem4.xlsx", excel_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
-        assert res_no_class.status_code == 422
-        assert "class_id is required" in res_no_class.json()["detail"]
+        assert res_no_class.status_code == 200, res_no_class.text
 
         # 2. Flat upload with explicit class_id must succeed and link student to that class
         res_with_class = client.post(

@@ -8,6 +8,7 @@ class ClassBase(BaseModel):
     name: str
     branch: str
     year: int
+    semester: Optional[int] = None
     section: Optional[str] = None
 
 class ClassOut(ClassBase):
@@ -181,6 +182,7 @@ class ClassUpdate(BaseModel):
     name: Optional[str] = None
     branch: Optional[str] = None
     year: Optional[int] = None
+    semester: Optional[int] = None
     section: Optional[str] = None
 
 class RoomCreate(BaseModel):

@@ -20,12 +20,11 @@ import { apiFetch as rawApiFetch, apiFetchJson as apiFetch, getApiErrorMessage, 
 import { useAuth } from "@/lib/auth/context"
 import { can } from "@/lib/permissions"
 
-function defaultSemesterForYear(year?: number | null): string {
-  if (year === 1) return "I"
-  if (year === 2) return "III"
-  if (year === 3) return "V"
-  if (year === 4) return "VII"
-  return "III"
+const ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
+function defaultSemesterForYear(year?: number | null, semester?: number | null): string {
+  if (semester && ROMAN[semester]) return ROMAN[semester]
+  if (year && year >= 1 && year <= 4) return ROMAN[year * 2 - 1]
+  return ""
 }
 
 const DAYS = ["MON", "TUE", "WED", "THUR", "FRI"] as const
@@ -85,7 +84,7 @@ function UploadTimetableModal({
 }) {
   const { toast } = useToast()
   const [classId, setClassId] = useState<string>("")
-  const [semester, setSemester] = useState("III")
+  const [semester, setSemester] = useState("")
   const [session, setSession] = useState("Jul-Dec 2026")
   const [file, setFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
@@ -338,7 +337,7 @@ function TimetableInputTab({
   const [classes, setClasses] = useState<ClassMeta[]>(() => getCachedJson<ClassMeta[]>("/classes") ?? [])
   const [faculty, setFaculty] = useState<FacultyMeta[]>(() => getCachedJson<FacultyMeta[]>("/faculty") ?? [])
   const [classId, setClassId] = useState<number | null>(null)
-  const [semester, setSemester] = useState("III")
+  const [semester, setSemester] = useState("")
   const [session, setSession] = useState("Jul-Dec 2026")
   const [grid, setGrid] = useState<Record<CellKey, TimetableEntry[]>>({})
   const [editing, setEditing] = useState<{ day: string; periodIdx: number } | null>(null)
