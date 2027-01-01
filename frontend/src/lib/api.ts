@@ -48,6 +48,12 @@ export function getApiBaseUrl(): string {
     if (host === '127.0.0.1' || host === 'localhost') {
       return `http://${host}:8000`
     }
+    // Deployed without NEXT_PUBLIC_API_URL: never fall back to localhost
+    // (browser would call the user's own machine). Paired Vercel projects
+    // are <name>-web.vercel.app (frontend) / <name>-api.vercel.app (backend).
+    if (host.endsWith('-web.vercel.app')) {
+      return `https://${host.replace(/-web\.vercel\.app$/, '-api.vercel.app')}`
+    }
   }
   return 'http://127.0.0.1:8000'
 }

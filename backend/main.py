@@ -211,6 +211,39 @@ def _run_dev_startup_db_init():
 if not is_production_env():
     _run_dev_startup_db_init()
 
+
+def _ensure_dynamic_class_semester():
+    """PR #4 added classes.semester (alembic 014) but production never runs
+    alembic on deploy, so every Class query 500s (frontend: 'cannot reach
+    backend') while /health stays ok. Idempotent, additive-only repair."""
+    try:
+        from sqlalchemy import inspect as _inspect
+        with engine.begin() as conn:
+            insp = _inspect(conn)
+            if "classes" not in insp.get_table_names():
+                return
+            cols = {c["name"] for c in insp.get_columns("classes")}
+            if "semester" in cols:
+                return
+            if engine.dialect.name == "postgresql":
+                conn.execute(models.text(
+                    "ALTER TABLE classes ADD COLUMN IF NOT EXISTS semester SMALLINT"))
+                for roman, sem in [("VIII",8),("VII",7),("VI",6),("IV",4),
+                                   ("III",3),("II",2),("I",1),("V",5)]:
+                    conn.execute(models.text(
+                        "UPDATE classes SET semester=:sem, year=:yr "
+                        "WHERE semester IS NULL AND upper(name) ~ ('\\m' || :roman || '\\M')"
+                    ).bindparams(sem=sem, yr=(sem + 1) // 2, roman=roman))
+            else:
+                conn.execute(models.text(
+                    "ALTER TABLE classes ADD COLUMN semester SMALLINT"))
+            print("Migration: added classes.semester (014 repair)", flush=True)
+    except Exception as exc:
+        print(f"warning: classes.semester repair failed: {exc}", flush=True)
+
+
+_ensure_dynamic_class_semester()
+
 app = FastAPI(title="MST Operations Portal API")
 
 cors_origins_raw = (
