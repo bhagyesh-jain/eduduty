@@ -29,12 +29,9 @@ interface BatchItem {
   is_named: boolean
 }
 
-const SUGGESTED_LABELS = [
-  "CI-1 MST-1", "CI-1 MST-2",
-  "CI-2 MST-1", "CI-2 MST-2",
-  "CY MST-1", "CY MST-2",
-  "CI-1 Sem3", "CI-1 Sem5", "CI-2 Sem3", "CI-2 Sem5", "CY Sem3", "CY Sem5",
-]
+// Suggested labels are derived from live classes (dynamic cohorts), never hardcoded.
+const suggestedLabels = (classes: ClassItem[]) =>
+  classes.flatMap((c) => [`${c.name} MST-1`, `${c.name} MST-2`])
 
 export default function AttendanceUpload() {
   const [classes, setClasses] = useState<ClassItem[]>(() => getCachedJson<ClassItem[]>('/classes') ?? [])
@@ -342,13 +339,13 @@ export default function AttendanceUpload() {
                     </label>
                     <Input
                       id="batch-label"
-                      placeholder="e.g. CI-1 MST-1, CI-2 Sem5, CY MST-2 …"
+                      placeholder="e.g. <Class> MST-1 — or leave target class empty to derive from filename"
                       value={batchLabel}
                       onChange={e => setBatchLabel(e.target.value)}
                       className="font-medium"
                     />
                     <div className="flex flex-wrap gap-1.5 pt-1">
-                      {SUGGESTED_LABELS.map(lbl => (
+                      {suggestedLabels(classes).map(lbl => (
                         <button
                           key={lbl}
                           type="button"

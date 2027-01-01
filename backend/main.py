@@ -712,41 +712,56 @@ def _get_or_create_faculty(db: Session, raw_name: str):
     return f
 
 
+ROMAN_SEM = {"I":1,"II":2,"III":3,"IV":4,"V":5,"VI":6,"VII":7,"VIII":8}
+SEM_ROMAN = {v:k for k,v in ROMAN_SEM.items()}
+
+def _derive_class_identity(text):
+    """Dynamic: branch/semester/year from any filename/label, e.g.
+    'CI-1 IV.xlsx', 'attendance-CY-semVI.xlsx', 'ME-2 Sem 7', 'CS sem3'.
+    Returns (branch, semester_int|None, year|None). No fixed class list."""
+    t = (text or "").upper()
+    sem = None
+    m = re.search(r"SEM(?:ESTER)?[\s_-]*([1-8]|VIII|VII|VI|IV|III|II|I|V)\b", t)
+    if m:
+        tok = m.group(1); sem = int(tok) if tok.isdigit() else ROMAN_SEM[tok]
+    if sem is None:
+        m = re.search(r"(?<![A-Z0-9])(VIII|VII|VI|IV|III|II|I|V)(?![A-Z0-9])", t)
+        if m: sem = ROMAN_SEM[m.group(1)]
+    # branch: first token like CI-1 / CY / ME-2, skipping generic words
+    branch = None
+    for tok in re.findall(r"[A-Z]+(?:-\d+)?", t):
+        if tok in ("ATTENDANCE","SEM","SEMESTER","MST","XLSX","XLS","SHEET","CLASS") or tok in ROMAN_SEM:
+            continue
+        branch = tok; break
+    year = (sem + 1) // 2 if sem else None
+    return branch, sem, year
+
 def _class_from_filename(db: Session, filename: str):
-    """Derive the class from workbook names like 'CI-1 IV.xlsx' / 'CI-2.xlsx' / 'CY VI.xlsx'."""
-    clean_fn = re.sub(r"[^A-Za-z0-9]", "", (filename or "").upper())
-    for existing in db.query(models.Class).filter(models.Class.active.is_(True)).all():
-        clean_name = re.sub(r"[^A-Za-z0-9]", "", existing.name.upper())
-        if clean_name and (clean_name in clean_fn or clean_fn.startswith(clean_name)):
-            sem_m = re.search(r"\b(II|III|IV|V|VI)\b", (filename or "").upper())
-            roman = sem_m.group(1) if sem_m else None
-            return existing, roman
-
-    m = re.match(r"\s*([A-Za-z]+-\d+|[A-Za-z]+)", filename or "")
-    branch = m.group(1).upper() if m else "CI-1"
-    sem_m = re.search(r"\b(II|III|IV|V|VI)\b", (filename or "").upper())
-    roman = sem_m.group(1) if sem_m else ""
-    # "CI-1 VI.xlsx" must match existing "CI-1 Sem VI", not create a
-    # duplicate class "CI-1 VI" holding a second copy of every student.
-    if roman:
-        for existing in db.query(models.Class).filter(models.Class.active.is_(True)).all():
-            ename = existing.name.upper()
-            if ename.startswith(branch) and re.search(rf"\b{roman}\b", ename):
+    """Find or create the class a sheet belongs to, fully dynamically."""
+    branch, sem, year = _derive_class_identity(filename)
+    roman = SEM_ROMAN.get(sem) if sem else None
+    if branch:
+        for existing in db.query(models.Class).all():
+            eb, esem, _ = _derive_class_identity(existing.name)
+            # match same branch + same semester (name variants: 'CI-1 Sem VI', 'CI-1 VI')
+            if (existing.branch or eb or "").upper() == branch and sem and (
+                    getattr(existing, "semester", None) == sem or esem == sem):
+                if not existing.active: existing.active = True
+                if getattr(existing, "semester", None) is None: existing.semester = sem
+                if year: existing.year = year
+                db.commit(); db.refresh(existing)
                 return existing, roman
-    year = {"II": 2, "III": 2, "IV": 2, "V": 3, "VI": 3}.get(roman, 2)
-    name = f"{branch} {roman}" if roman else branch
+    if not branch:
+        raise HTTPException(status_code=422, detail="Could not derive class/branch from filename; select a target class or name file like 'CI-1 Sem5.xlsx'.")
+    name = f"{branch} Sem {roman}" if roman else branch
     c = crud.get_class_by_name(db, name)
-    if c and not c.active:
+    if c:
         c.active = True
-        db.commit()
-        db.refresh(c)
-    elif not c:
-        c = models.Class(name=name, branch=branch, year=year)
-        db.add(c)
-        db.commit()
-        db.refresh(c)
-    return c, roman or None
-
+        if sem: c.semester = sem; c.year = year
+        db.commit(); db.refresh(c); return c, roman
+    c = models.Class(name=name, branch=branch, year=year or 1, semester=sem)
+    db.add(c); db.commit(); db.refresh(c)
+    return c, roman
 
 def get_non_attempted_exams_for_class(db: Session, class_id: int) -> list[models.MstExam]:
     """Find all active exams applicable to this class that have no recorded student attempts.
@@ -1052,12 +1067,10 @@ async def upload_attendance(
             db.rollback()
             raise HTTPException(status_code=400, detail=f"Subject workbook import failed: {exc}")
 
-    # Flat fallback requires explicit or inferrable class_id
+    # Flat fallback: derive/create class dynamically from filename/batch label
     if not target_class_id:
-        raise HTTPException(
-            status_code=422,
-            detail="class_id is required for flat attendance file upload",
-        )
+        derived, _sem = _class_from_filename(db, filename if _derive_class_identity(filename)[0] else (batch_label or filename))
+        target_class_id = derived.id
     target_class = db.query(models.Class).filter(models.Class.id == target_class_id, models.Class.active.is_(True)).first()
     if not target_class:
         raise HTTPException(status_code=404, detail=f"Class with id {target_class_id} not found")
@@ -2433,10 +2446,10 @@ def generate_seating(
         raise HTTPException(status_code=404, detail="Exam not found")
 
     pairing_mode = (req.pairing_mode or "same_year_batch").strip().lower()
-    if pairing_mode not in ("same_year_batch", "different_year", "single"):
+    if pairing_mode not in ("same_year_batch", "different_year", "two_class", "single"):
         raise HTTPException(
             status_code=400,
-            detail="pairing_mode must be 'same_year_batch', 'different_year', or 'single'.",
+            detail="pairing_mode must be 'same_year_batch', 'two_class'/'different_year', or 'single'.",
         )
 
     if req.benches_per_room is not None and (req.benches_per_room < 1 or req.benches_per_room > 120):
@@ -2455,7 +2468,7 @@ def generate_seating(
         sorted_elig = sorted(primary_eligible, key=_natural_roll_key)
         pairs = [(s, None) for s in sorted_elig]
 
-    elif pairing_mode == "different_year":
+    elif pairing_mode in ("different_year", "two_class"):
         secondary_exam = None
         if req.secondary_mst_exam_id is not None:
             if req.secondary_mst_exam_id == exam.id:
@@ -2500,7 +2513,7 @@ def generate_seating(
         if not secondary_eligible:
             raise HTTPException(
                 status_code=409,
-                detail="Different-year pairing requires another active exam/class from another year with eligible students.",
+                detail="Two-class pairing requires another active exam/class with eligible students.",
             )
 
         prim_sorted = sorted(primary_eligible, key=_natural_roll_key)
@@ -3861,7 +3874,7 @@ def save_timetable_for_class(
 async def upload_timetable_image(
     file: UploadFile = File(...),
     class_id: Optional[int] = Form(None),
-    semester: str = Form("III"),
+    semester: str = Form(""),
     session: str = Form("Jul-Dec 2026"),
     year: Optional[int] = Form(None),
     user: models.User = Depends(require_permission("exam.update")),
@@ -3921,7 +3934,7 @@ async def upload_timetable_image(
     if not cls:
         cls = db.query(models.Class).first()
 
-    target_sem = semester.strip().upper() if semester else "III"
+    target_sem = semester.strip().upper() if semester else ""
     target_year = year or cls.year or 2
 
     # 2. Check pre-transcribed timetable sheet database

@@ -13,6 +13,7 @@ class Class(Base):
     name = Column(String(20), unique=True, nullable=False)
     branch = Column(String(50), nullable=False)
     year = Column(SmallInteger, nullable=False)
+    semester = Column(SmallInteger)  # 1-8, derived from sheet/filename; NULL = unknown
     section = Column(String(10))
     active = Column(Boolean, default=True, server_default=text("true"), nullable=False)
 
